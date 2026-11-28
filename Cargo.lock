@@ -2589,7 +2589,7 @@ dependencies = [
  "image",
  "indoc",
  "instant",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "jiff 1.0.0",
  "lsp-types",
  "markdown",
