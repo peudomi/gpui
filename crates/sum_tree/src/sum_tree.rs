@@ -1570,6 +1570,7 @@ mod tests {
 
     #[test]
     fn test_random() {
+        env_logger::builder().is_test(true).init();
         let mut starting_seed = 0;
         if let Ok(value) = std::env::var("SEED") {
             starting_seed = value.parse().expect("invalid SEED variable");

@@ -1,12 +1,12 @@
 use crate::WgpuContext;
 use crate::wgpu_renderer::DEPTH_FORMAT;
 use anyhow::{Context as _, Result};
-use collections::FxHashMap;
 use gpui::{
     Bounds, DevicePixels, MAX_SHADER_PARAMS, MAX_SHADER_TEXTURES, PaintShader, PlatformTextures,
     Size, TextureFormat, TextureId,
 };
 use gpui_shader::{ShaderModule, ShaderQuadInstance, TEXTURE_COUNT};
+use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 use std::{borrow::Cow, mem, num::NonZeroU64, ops::Range, sync::Arc};
 

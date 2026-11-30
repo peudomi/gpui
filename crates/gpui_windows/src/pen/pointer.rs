@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use collections::HashMap;
 use gpui::{PenPhase, PenSample, PenTip, point, px};
+use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HANDLE, HWND, POINT, RECT, WPARAM},
@@ -58,7 +58,7 @@ impl HimetricToScreen {
 }
 
 pub(super) struct PointerSource {
-    devices: HashMap<isize, Option<HimetricToScreen>>,
+    devices: FxHashMap<isize, Option<HimetricToScreen>>,
     ticks_per_second: f64,
 }
 
@@ -67,7 +67,7 @@ impl Default for PointerSource {
         let mut frequency = 0;
         unsafe { QueryPerformanceFrequency(&mut frequency) }.ok();
         Self {
-            devices: HashMap::default(),
+            devices: FxHashMap::default(),
             ticks_per_second: frequency as f64,
         }
     }

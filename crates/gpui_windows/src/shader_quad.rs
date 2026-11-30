@@ -1,12 +1,12 @@
 use std::{ffi::CString, mem, ptr, slice, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow};
-use collections::FxHashMap;
 use gpui::{
     Bounds, DevicePixels, MAX_SHADER_PARAMS, MAX_SHADER_TEXTURES, PaintShader, PlatformTextures,
     Size, TextureFormat, TextureId,
 };
 use gpui_shader::{ShaderModule, ShaderQuadInstance, hlsl};
+use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
 use windows::{
     Win32::Graphics::{

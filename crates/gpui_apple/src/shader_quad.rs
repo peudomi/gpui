@@ -1,10 +1,10 @@
 use anyhow::{Context as _, Result, anyhow};
-use collections::FxHashMap;
 use gpui::{
     Bounds, DevicePixels, MAX_SHADER_TEXTURES, PaintShader, PlatformTextures, Size, TextureFormat,
     TextureId,
 };
 use gpui_shader::{ShaderModule, ShaderQuadInstance, msl};
+use gpui_util::collections::FxHashMap;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{

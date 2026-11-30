@@ -20,6 +20,7 @@ proptest = { workspace = true, optional = true }
 
 [dev-dependencies]
 log.workspace = true
+env_logger.workspace = true
 rand.workspace = true
 proptest.workspace = true
 
