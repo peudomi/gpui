@@ -2,7 +2,7 @@ use crate::{
     HitboxId, InputEvent, KeyEvent, Modifiers, MouseEvent, Pixels, PlatformInput, Point, TouchId,
     seal::Sealed,
 };
-use collections::FxHashSet;
+use gpui_util::collections::FxHashSet;
 use smallvec::SmallVec;
 use std::time::Duration;
 
