@@ -5,14 +5,14 @@
 
 mod app;
 
-use gpui::{App, AppContext as _, WindowOptions};
+use gpui::{App, AppContext as _, TaskExt as _, WindowOptions};
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
         cx.open_window(WindowOptions::default(), |window, cx| {
             cx.new(|cx| app::PenExample::new(window, cx))
         })
-        .unwrap();
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

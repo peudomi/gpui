@@ -1,33 +1,79 @@
 use std::{
     ops::Range,
     slice,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
+use gpui::{
+    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintShader, PaintSurface,
+    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PlatformTextures, PolychromeSprite,
+    PrimitiveBatch, Quad, Scene, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+};
 use gpui_util::ResultExt;
+#[cfg(feature = "test-support")]
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+};
+#[cfg(debug_assertions)]
+use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D::*,
-            Direct3D11::*,
-            DirectComposition::*,
-            DirectWrite::*,
-            Dxgi::{Common::*, *},
+            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+            Direct3D11::{
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
+                D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
+                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
+                D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
+                D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
+                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
+                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
+                D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
+                ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
+                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
+                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+            },
+            DirectComposition::{
+                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
+                IDCompositionVisual,
+            },
+            Dxgi::{
+                Common::{
+                    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_FORMAT,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+                },
+                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
+                IDXGISwapChain1, IDXGISwapChain3,
+            },
         },
     },
     core::{HSTRING, Interface},
 };
 
+use crate::FontRenderingParams;
+use crate::directx_atlas::DirectXAtlas;
+use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
 use crate::output_color::{self, OutputColorMode};
 use crate::shader_quad::ShaderQuads;
-use crate::*;
-use gpui::*;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 
-pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
 // Wide-gamut rendering: the scene is rendered with sRGB-encoded values into
 // half-float targets, so components outside [0, 1] survive blending. The
 // wide_present pass then converts for the swap chain, whose format depends on
@@ -41,16 +87,11 @@ fn swap_chain_format(mode: OutputColorMode) -> DXGI_FORMAT {
         OutputColorMode::DisplayReferred { .. } => DXGI_FORMAT_B8G8R8A8_UNORM,
     }
 }
+
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
-pub(crate) struct FontInfo {
-    pub gamma_ratios: [f32; 4],
-    pub grayscale_enhanced_contrast: f32,
-    pub subpixel_enhanced_contrast: f32,
-    pub is_bgr: bool,
-}
-
-pub(crate) struct DirectXRenderer {
+/// Renders GPUI scenes into a window using Direct3D 11.
+pub struct D3D11Renderer {
     hwnd: HWND,
     atlas: Arc<DirectXAtlas>,
     devices: Option<DirectXRendererDevices>,
@@ -59,7 +100,8 @@ pub(crate) struct DirectXRenderer {
     pipelines: DirectXRenderPipelines,
     shader_quads: ShaderQuads,
     direct_composition: Option<DirectComposition>,
-    font_info: &'static FontInfo,
+    font_rendering_params: FontRenderingParams,
+    invalidate_devices: Arc<AtomicBool>,
 
     width: u32,
     height: u32,
@@ -181,12 +223,14 @@ impl DirectXRendererDevices {
     }
 }
 
-impl DirectXRenderer {
+impl D3D11Renderer {
     pub(crate) fn new(
         hwnd: HWND,
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
         use_extended_srgb: bool,
+        font_rendering_params: FontRenderingParams,
+        invalidate_devices: Arc<AtomicBool>,
     ) -> Result<Self> {
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
@@ -226,7 +270,7 @@ impl DirectXRenderer {
             Some(composition)
         };
 
-        Ok(DirectXRenderer {
+        Ok(Self {
             hwnd,
             atlas,
             devices: Some(devices),
@@ -235,7 +279,8 @@ impl DirectXRenderer {
             pipelines,
             shader_quads,
             direct_composition,
-            font_info: Self::get_font_info(),
+            font_rendering_params,
+            invalidate_devices,
             width: 1,
             height: 1,
             output_monitor,
@@ -245,11 +290,12 @@ impl DirectXRenderer {
         })
     }
 
-    pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    /// Returns the atlas used to store sprites for this renderer.
+    pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
     }
 
-    pub(crate) fn textures(&self) -> Option<Arc<dyn PlatformTextures>> {
+    pub fn textures(&self) -> Option<Arc<dyn PlatformTextures>> {
         self.shader_quads.textures()
     }
 
@@ -264,16 +310,22 @@ impl DirectXRenderer {
             OutputColorMode::ScRgb => (0, output_color::IDENTITY_MATRIX),
             OutputColorMode::DisplayReferred { matrix } => (1, matrix),
         };
+        let FontRenderingParams {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast,
+            is_bgr,
+        } = self.font_rendering_params;
         update_buffer(
             device_context,
             self.globals.global_params_buffer.as_ref().unwrap(),
             &[GlobalParams {
-                gamma_ratios: self.font_info.gamma_ratios,
+                gamma_ratios,
                 color_matrix_rows,
                 viewport_size: [resources.viewport.Width, resources.viewport.Height],
-                grayscale_enhanced_contrast: self.font_info.grayscale_enhanced_contrast,
-                subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
-                is_bgr: self.font_info.is_bgr as u32,
+                grayscale_enhanced_contrast,
+                subpixel_enhanced_contrast,
+                is_bgr: is_bgr as u32,
                 depth_scale,
                 color_output_mode,
                 _pad: 0,
@@ -333,7 +385,7 @@ impl DirectXRenderer {
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
         try_to_recover_from_device_lost(|| {
             self.handle_device_lost_impl(directx_devices)
-                .context("DirectXRenderer handling device lost")
+                .context("D3D11Renderer handling device lost")
         })
     }
 
@@ -409,7 +461,8 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    pub(crate) fn draw(
+    /// Renders and presents a scene unless drawing is paused after device recovery.
+    pub fn draw(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
@@ -531,7 +584,7 @@ impl DirectXRenderer {
     /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
     /// texture, maps it, and converts BGRA to RGBA.
     #[cfg(feature = "test-support")]
-    pub(crate) fn render_to_image(
+    pub fn render_to_image(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
@@ -607,7 +660,7 @@ impl DirectXRenderer {
     /// on display and system setting changes, which can toggle advanced color
     /// or reassign the monitor's ICC profile without the window changing
     /// monitors.
-    pub(crate) fn invalidate_output_color_mode(&mut self) {
+    pub fn invalidate_output_color_mode(&mut self) {
         self.output_monitor = HMONITOR::default();
     }
 
@@ -735,7 +788,16 @@ impl DirectXRenderer {
         )
     }
 
-    pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
+    /// Resizes the render target, requesting device recovery if the resize fails.
+    pub fn resize(&mut self, new_size: Size<DevicePixels>) {
+        if let Err(error) = self.try_resize(new_size) {
+            log::error!("Failed to resize renderer, invalidating devices: {error}");
+            // The vsync thread must recreate the devices because the window lost its render target.
+            self.invalidate_devices.store(true, Ordering::Release);
+        }
+    }
+
+    fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
         if self.width == width && self.height == height {
@@ -1052,7 +1114,8 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
+    /// Returns the specifications of the GPU used by this renderer.
+    pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let desc = unsafe { devices.adapter.GetDesc1() }?;
         let is_software_emulated = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
@@ -1086,22 +1149,8 @@ impl DirectXRenderer {
         })
     }
 
-    pub(crate) fn get_font_info() -> &'static FontInfo {
-        static CACHED_FONT_INFO: OnceLock<FontInfo> = OnceLock::new();
-        CACHED_FONT_INFO.get_or_init(|| unsafe {
-            let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
-            let render_params: IDWriteRenderingParams1 =
-                factory.CreateRenderingParams().unwrap().cast().unwrap();
-            FontInfo {
-                gamma_ratios: gpui::get_gamma_correction_ratios(render_params.GetGamma()),
-                grayscale_enhanced_contrast: render_params.GetGrayscaleEnhancedContrast(),
-                subpixel_enhanced_contrast: render_params.GetEnhancedContrast(),
-                is_bgr: render_params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
-            }
-        })
-    }
-
-    pub(crate) fn mark_drawable(&mut self) {
+    /// Resumes drawing after the scene has been rebuilt with the recovered device.
+    pub fn mark_drawable(&mut self) {
         self.skip_draws = false;
     }
 }
@@ -1560,7 +1609,7 @@ struct WidePresentInstance {
     _unused: [f32; 4],
 }
 
-impl Drop for DirectXRenderer {
+impl Drop for D3D11Renderer {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         if let Some(devices) = &self.devices {
