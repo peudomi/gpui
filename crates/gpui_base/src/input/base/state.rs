@@ -12,6 +12,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
+use instant::Duration;
 use ropey::{Rope, RopeSlice};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -1169,6 +1170,15 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[doc(hidden)]
     pub fn replaceable(mut self, allow: bool) -> Self {
         self.replaceable = allow;
+        self
+    }
+
+    /// Set the maximum pause between compatible edits that can share an undo step.
+    ///
+    /// By default, compatible edits coalesce regardless of elapsed time. Explicit
+    /// boundaries and atomic edits still start separate undo steps.
+    pub fn undo_group_interval(mut self, interval: Duration) -> Self {
+        self.undo_manager.set_group_interval(interval);
         self
     }
 
@@ -7220,21 +7230,24 @@ mod tests {
             make: impl FnOnce(&mut Window, &mut Context<InputBaseState<M>>) -> InputBaseState<M>
             + 'static,
         ) -> Self {
-            let mut input: Option<Entity<InputBaseState<M>>> = None;
-
+            let input_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
             let window = cx.update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    // Set up the theme first
-                    cx.set_global(Theme::default());
-                    // Initialize input keybindings
-                    super::super::init(cx);
+                cx.open_window(Default::default(), {
+                    let input_slot = input_slot.clone();
+                    move |window, cx| {
+                        // Set up the theme first
+                        cx.set_global(Theme::default());
+                        // Initialize input keybindings
+                        super::super::init(cx);
 
-                    input = Some(cx.new(|cx| make(window, cx)));
+                        *input_slot.borrow_mut() = Some(cx.new(|cx| make(window, cx)));
 
-                    cx.new(|_| TestRoot(input.clone().unwrap()))
+                        cx.new(|_| TestRoot(input_slot.borrow().clone().unwrap()))
+                    }
                 })
-                .unwrap()
             });
+            let window = cx.executor().block_test(window).unwrap();
+            let input = input_slot.take();
 
             Self {
                 input: input.unwrap(),
@@ -8498,21 +8511,27 @@ mod tests {
         searchable: bool,
     ) -> (Entity<InputBaseState<EditorMode>>, Rc<Cell<usize>>) {
         let search_requests = Rc::new(Cell::new(0));
-        let mut editor = None;
+        let editor_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.set_global(Theme::default());
-                super::super::init(cx);
-                let state =
-                    cx.new(|cx| crate::input::EditorState::new(window, cx).searchable(searchable));
-                editor = Some(state.clone());
-                cx.new(|_| SearchHost {
-                    editor: state,
-                    search_requests: search_requests.clone(),
-                })
+            cx.open_window(Default::default(), {
+                let editor_slot = editor_slot.clone();
+                let search_requests = search_requests.clone();
+                move |window, cx| {
+                    cx.set_global(Theme::default());
+                    super::super::init(cx);
+                    let state = cx.new(|cx| {
+                        crate::input::EditorState::new(window, cx).searchable(searchable)
+                    });
+                    *editor_slot.borrow_mut() = Some(state.clone());
+                    cx.new(|_| SearchHost {
+                        editor: state,
+                        search_requests: search_requests.clone(),
+                    })
+                }
             })
-            .unwrap()
         });
+        let window = cx.executor().block_test(window).unwrap();
+        let editor = editor_slot.take();
         let editor = editor.unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, cx| {
@@ -8927,6 +8946,26 @@ mod tests {
                 state.replace_text_in_range(None, "b", window, cx);
                 assert_eq!(state.value(), "ab");
 
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_undo_manager_group_interval_splits_typing(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state.undo_group_interval(Duration::ZERO));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "a", window, cx);
+                state.replace_text_in_range(None, "b", window, cx);
+                assert_eq!(state.value(), "ab");
+
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "a");
                 state.undo(&Undo, window, cx);
                 assert_eq!(state.value(), "");
             });
@@ -9409,6 +9448,25 @@ mod tests {
                 state.set_value("aaa bbb ccc", window, cx);
                 state.select_word(9, window, cx);
                 assert_eq!(state.selected_range(), 8..11);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_dragging_after_triple_click_keeps_the_clicked_line(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("aaa\nbbb\nccc", window, cx);
+                state.select_line(5, window, cx);
+                assert_eq!(state.selected_range(), 4..7);
+
+                // Dragging up reaches the line above and still covers the clicked line.
+                state.select_to(0, cx);
+                assert_eq!(state.selected_range(), 0..7);
             });
         });
     }
