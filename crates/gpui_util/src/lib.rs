@@ -189,14 +189,14 @@ pub fn canonical_float_bits(value: f32) -> u32 {
 }
 
 pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
-    static ZED_MEASUREMENTS: OnceLock<bool> = OnceLock::new();
-    let zed_measurements = ZED_MEASUREMENTS.get_or_init(|| {
-        env::var("ZED_MEASUREMENTS")
+    static GPUI_MEASUREMENTS: OnceLock<bool> = OnceLock::new();
+    let gpui_measurements = GPUI_MEASUREMENTS.get_or_init(|| {
+        env::var("GPUI_MEASUREMENTS")
             .map(|measurements| measurements == "1" || measurements == "true")
             .unwrap_or(false)
     });
 
-    if *zed_measurements {
+    if *gpui_measurements {
         let start = Instant::now();
         let result = f();
         let elapsed = start.elapsed();
@@ -207,14 +207,20 @@ pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Not public API: re-exports for this crate's exported macros.
+#[doc(hidden)]
+pub mod private {
+    pub use log;
+}
+
 #[macro_export]
 macro_rules! debug_panic {
     ( $($fmt_arg:tt)* ) => {
         if cfg!(debug_assertions) {
             panic!( $($fmt_arg)* );
         } else {
-            let backtrace = std::backtrace::Backtrace::capture();
-            log::error!("{}\n{:?}", format_args!($($fmt_arg)*), backtrace);
+            let backtrace = ::std::backtrace::Backtrace::capture();
+            $crate::private::log::error!("{}\n{:?}", format_args!($($fmt_arg)*), backtrace);
         }
     };
 }

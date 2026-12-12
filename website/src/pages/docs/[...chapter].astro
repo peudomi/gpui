@@ -1,0 +1,39 @@
+---
+import { render } from "astro:content";
+import ExampleGallery from "@/components/docs/ExampleGallery.astro";
+import DocsChapterLayout from "@/layouts/DocsChapterLayout.astro";
+import { docsChapters } from "@/lib/docs-markdown";
+import { chapterSegment, introductionChapter } from "@/lib/gpui-docs.mjs";
+
+export async function getStaticPaths() {
+  return (await docsChapters()).map((entry) => ({
+    params: { chapter: chapterSegment(entry.id) },
+    props: { entry },
+  }));
+}
+
+const { entry } = Astro.props;
+const { Content, headings } = await render(entry);
+const title =
+  entry.id === introductionChapter.id
+    ? introductionChapter.title
+    : entry.data.title;
+const source = `https://github.com/zed-industries/gpui/blob/main/docs/src/${entry.id}.md`;
+---
+
+<DocsChapterLayout
+  {title}
+  description={entry.data.description}
+  headings={headings}
+  source={source}
+>
+  {
+    entry.id === "examples" ? (
+      <ExampleGallery {headings}>
+        <Content />
+      </ExampleGallery>
+    ) : (
+      <Content />
+    )
+  }
+</DocsChapterLayout>

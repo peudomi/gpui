@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn mask_source_matches_renderer_shaders() {
-        let renderer = include_str!("../../gpui_wgpu/src/shaders.wgsl");
+        let renderer = include_str!("../../gpui_renderer_wgpu/src/shaders.wgsl");
         let mut rest = MASK_SOURCE;
         while let Some(start) = rest
             .find("\nfn ")
@@ -313,7 +313,7 @@ mod tests {
             let function = &rest[start..end];
             assert!(
                 renderer.contains(function),
-                "mask.wgsl diverged from gpui_wgpu/src/shaders.wgsl:\n{function}"
+                "mask.wgsl diverged from gpui_renderer_wgpu/src/shaders.wgsl:\n{function}"
             );
             rest = &rest[end..];
         }

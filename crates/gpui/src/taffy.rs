@@ -139,11 +139,18 @@ pub struct TaffyLayoutEngine {
     /// Keeps layout nodes alive from one frame to the next, so Taffy's layout cache can
     /// skip subtrees whose styles and children didn't change.
     cache: LayoutCache,
-    absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
-    /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
-    absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
+    absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+}
+
+/// Where a node ended up in window coordinates, computed from its ancestors' layouts.
+#[derive(Clone, Copy)]
+struct AbsoluteLayout {
+    /// Pixel-snapped bounds in logical pixels.
+    bounds: Bounds<Pixels>,
+    /// Unrounded border-box top-left in device pixels, which children are placed from.
+    outer_origin: Point<f32>,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -194,8 +201,7 @@ impl TaffyLayoutEngine {
             taffy,
             contexts: SecondaryMap::new(),
             cache: LayoutCache::default(),
-            absolute_layout_bounds: FxHashMap::default(),
-            absolute_outer_origins: FxHashMap::default(),
+            absolute_layouts: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
         }
@@ -207,8 +213,7 @@ impl TaffyLayoutEngine {
         self.taffy.clear();
         self.contexts.clear();
         self.cache = LayoutCache::default();
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
+        self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
 
@@ -235,8 +240,7 @@ impl TaffyLayoutEngine {
     pub fn clear(&mut self) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
+        self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
 
@@ -485,8 +489,7 @@ impl TaffyLayoutEngine {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
-                self.absolute_layout_bounds.remove(&id);
-                self.absolute_outer_origins.remove(&id);
+                self.absolute_layouts.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -637,39 +640,37 @@ impl TaffyLayoutEngine {
     // 1dp residual into descendants.
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
-            return layout;
+        self.absolute_layout(id, scale_factor).bounds
+    }
+
+    fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
+        if let Some(layout) = self.absolute_layouts.get(&id) {
+            return *layout;
         }
 
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let layout_location = layout.location;
-        let layout_size = layout.size;
-        let parent = self.taffy.parent(id.0);
-
-        let absolute_outer_origin = match parent {
+        let layout_location = Point::from(layout.location);
+        let layout_size = Size::from(layout.size);
+        let outer_origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
-                let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = *self
-                    .absolute_outer_origins
-                    .get(&parent_id)
-                    .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+                self.absolute_layout(parent_id.into(), scale_factor)
+                    .outer_origin
+                    + layout_location
             }
-            None => Point::from(layout_location),
+            None => layout_location,
         };
-        self.absolute_outer_origins
-            .insert(id, absolute_outer_origin);
 
-        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
+        let outer_far = outer_origin + Point::from(layout_size);
         let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
+            outer_origin.map(round_half_toward_zero),
+            outer_far.map(round_half_toward_zero),
         );
-
-        let bounds = (snapped_bounds / scale_factor).map(Pixels);
-        self.absolute_layout_bounds.insert(id, bounds);
-        bounds
+        let layout = AbsoluteLayout {
+            bounds: (snapped_bounds / scale_factor).map(Pixels),
+            outer_origin,
+        };
+        self.absolute_layouts.insert(id, layout);
+        layout
     }
 }
 
@@ -1715,7 +1716,9 @@ mod tests {
             ..Default::default()
         };
 
-        let padding = LayoutStyle::new(&style, Pixels(16.0), 1.0).to_taffy().padding;
+        let padding = LayoutStyle::new(&style, Pixels(16.0), 1.0)
+            .to_taffy()
+            .padding;
         let expected_left = 7.0 * (2.5 / 7.5);
         assert_eq!(padding.left, LengthPercentage::length(expected_left));
         assert_eq!(padding.right, LengthPercentage::length(7.0 - expected_left));
@@ -1723,7 +1726,9 @@ mod tests {
         assert_eq!(padding.bottom, LengthPercentage::length(6.5));
 
         style.size.width = Length::Definite(Pixels(100.0).into());
-        let padding = LayoutStyle::new(&style, Pixels(16.0), 1.0).to_taffy().padding;
+        let padding = LayoutStyle::new(&style, Pixels(16.0), 1.0)
+            .to_taffy()
+            .padding;
         assert_eq!(padding.left, LengthPercentage::length(2.0));
         assert_eq!(padding.right, LengthPercentage::length(5.0));
         assert_eq!(padding.top, LengthPercentage::length(6.5));
@@ -1732,7 +1737,9 @@ mod tests {
         style.size.width = Length::Auto;
         style.padding.top = Pixels(6.75).into();
         style.padding.bottom = Pixels(6.75).into();
-        let padding = LayoutStyle::new(&style, Pixels(16.0), 2.0).to_taffy().padding;
+        let padding = LayoutStyle::new(&style, Pixels(16.0), 2.0)
+            .to_taffy()
+            .padding;
         assert_eq!(padding.top, LengthPercentage::length(13.5));
         assert_eq!(padding.bottom, LengthPercentage::length(13.5));
     }

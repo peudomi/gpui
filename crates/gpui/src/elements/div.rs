@@ -1409,7 +1409,7 @@ pub trait InteractiveElement: Sized {
 pub trait StatefulInteractiveElement: InteractiveElement {
     /// Set the accessible role for this element.
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn role(mut self, role: accesskit::Role) -> Self {
         debug_assert!(
             role != accesskit::Role::GenericContainer,
@@ -1496,6 +1496,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Set the selected state for this element.
     fn aria_selected(mut self, selected: bool) -> Self {
         self.interactivity().aria.selected = Some(selected);
+        self
+    }
+
+    /// Mark this element as disabled for assistive technology.
+    ///
+    /// Note that this does not block input events or focus on its own; it only
+    /// reports the disabled state in the accessibility tree.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
         self
     }
 
@@ -1601,7 +1610,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Register a handler for an accessibility action on this element.
     /// The handler is called when a screen reader requests the given action.
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     #[inline(always)]
     fn on_a11y_action(
         mut self,
@@ -2303,6 +2312,7 @@ pub(crate) struct AriaProperties {
     pub(crate) description: Option<SharedString>,
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
+    pub(crate) disabled: bool,
     pub(crate) expanded: Option<bool>,
     pub(crate) toggled: Option<accesskit::Toggled>,
     pub(crate) numeric_value: Option<f64>,
@@ -3860,6 +3870,9 @@ impl Interactivity {
         }
         if let Some(selected) = self.aria.selected {
             node.set_selected(selected);
+        }
+        if self.aria.disabled {
+            node.set_disabled();
         }
         if let Some(expanded) = self.aria.expanded {
             node.set_expanded(expanded);
@@ -5791,6 +5804,31 @@ mod tests {
         element.interactivity().write_a11y_info(&mut node);
 
         assert_eq!(node.author_id(), Some("settings.buffer-font-size"));
+    }
+
+    #[test]
+    fn test_aria_disabled_builder_writes_disabled_flag() {
+        let default_element = div().id("switch").role(accesskit::Role::Switch);
+        let mut default_node = accesskit::Node::new(accesskit::Role::Switch);
+        default_element.write_a11y_info(&mut default_node);
+        assert!(!default_node.is_disabled());
+
+        let disabled_element = div()
+            .id("switch")
+            .role(accesskit::Role::Switch)
+            .aria_disabled(true);
+        let mut disabled_node = accesskit::Node::new(accesskit::Role::Switch);
+        disabled_element.write_a11y_info(&mut disabled_node);
+        assert!(disabled_node.is_disabled());
+
+        let reenabled_element = div()
+            .id("switch")
+            .role(accesskit::Role::Switch)
+            .aria_disabled(true)
+            .aria_disabled(false);
+        let mut reenabled_node = accesskit::Node::new(accesskit::Role::Switch);
+        reenabled_element.write_a11y_info(&mut reenabled_node);
+        assert!(!reenabled_node.is_disabled());
     }
 
     #[test]
