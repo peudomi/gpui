@@ -2770,7 +2770,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         // Android delivers its back button as escape, and back leaves a field's
         // text alone: it closes what is open or navigates.
-        if self.clean_on_escape && !cfg!(target_os = "android") {
+        if self.clean_on_escape && !cfg!(target_os = "android") && self.text.len() > 0 {
             return self.clean(window, cx);
         }
 
@@ -3753,7 +3753,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
 
         if !self.is_multi_line() {
-            new_text = new_text.replace('\n', "");
+            // Each line break in pasted text becomes one space, as browsers do
+            // for a one-line field, so `12\n34` stays two words. A number field
+            // keeps dropping them: a space is not a digit. Tabs are still
+            // dropped by `normalize_input`. See issue #4718.
+            if !matches!(self.mask_pattern, MaskPattern::Number { .. }) {
+                new_text = new_text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            } else {
+                new_text = new_text.replace('\n', "");
+            }
             self.replace_text_in_range_silent(None, &new_text, window, cx);
             return;
         }
@@ -10526,8 +10534,23 @@ mod tests {
             input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
                 state.paste(&Paste, window, cx);
-                assert_eq!(state.value(), "abcd");
+                assert_eq!(state.value(), "a b c d");
             });
+
+            // Issue #4718: a pasted line break separates words; a tab is still dropped.
+            for (clip, expected) in [
+                ("12\n34", "12 34"),
+                ("12\r\n34", "12 34"),
+                ("12\r34", "12 34"),
+                ("12\t34", "1234"),
+            ] {
+                cx.write_to_clipboard(ClipboardItem::new_string(clip.to_string()));
+                input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    state.paste(&Paste, window, cx);
+                    assert_eq!(state.value(), expected, "{clip:?}");
+                });
+            }
         });
 
         cx.run_until_parked();
@@ -15590,6 +15613,77 @@ mod tests {
                 assert_eq!(state.indent_of_next_line_at(offset), "\t");
             });
         });
+    }
+
+    // Android maps Back to Escape and deliberately keeps the input text.
+    #[cfg(not(target_os = "android"))]
+    #[gpui::test]
+    fn escape_propagates_to_dialog_when_input_is_empty(cx: &mut TestAppContext) {
+        use crate::{
+            dialog::{Dialog, DialogHandle},
+            input::InputState,
+        };
+
+        struct Harness {
+            focus: FocusHandle,
+            handle: DialogHandle,
+            input: Entity<InputState>,
+        }
+
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                Dialog::new(cx)
+                    .handle(self.handle.clone())
+                    .focus_handle(self.focus.clone())
+                    .popup(self.input.clone())
+            }
+        }
+
+        cx.update(crate::init);
+
+        let handle = DialogHandle::new(false);
+        let (view, vcx) = cx.add_window_view({
+            let handle = handle.clone();
+            move |window, cx| Harness {
+                focus: cx.focus_handle(),
+                handle,
+                input: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .clean_on_escape()
+                        .default_value("hello")
+                }),
+            }
+        });
+        let input = view.read_with(vcx, |view, _| view.input.clone());
+        let open_and_focus_input = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                handle.open(window, cx);
+                window.draw(cx).clear(cx);
+                input.update(cx, |state, cx| state.focus(window, cx));
+                window.draw(cx).clear(cx);
+            });
+        };
+        open_and_focus_input(vcx);
+
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(input.read_with(vcx, |state, _| state.value()), "");
+        assert!(handle.is_open(), "clearing text should consume Escape");
+
+        vcx.simulate_keystrokes("escape");
+        assert!(
+            !handle.is_open(),
+            "second Escape on the cleared input should close the dialog"
+        );
+
+        // Already empty: the first Escape closes the dialog.
+        open_and_focus_input(vcx);
+        assert!(handle.is_open());
+
+        vcx.simulate_keystrokes("escape");
+        assert!(
+            !handle.is_open(),
+            "first Escape on an empty input should close the dialog"
+        );
     }
 }
 
