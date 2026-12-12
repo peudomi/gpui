@@ -1,25 +1,24 @@
 # gpui (fork)
 
 This repository is a fork of [GPUI](https://www.gpui.rs), the GPU-accelerated UI
-framework for Rust, extracted from the [Zed](https://github.com/zed-industries/zed)
-monorepo by Zed Industries, Inc.
+framework for Rust by Zed Industries, Inc. It follows
+[`zed-industries/gpui`](https://github.com/zed-industries/gpui); until
+2026-12-13 it followed the [Zed](https://github.com/zed-industries/zed)
+monorepo, where GPUI lived before.
 
 ## Notice of modifications
 
 Per the Apache License 2.0 §4(b), this fork has been modified from the upstream
-source (`zed-industries/zed`):
+source (`zed-industries/gpui`, and before it `zed-industries/zed`):
 
-- Everything unrelated to GPUI has been removed. Only the `gpui*` crates, their
-  in-repo dependencies (`bench_metrics`, `collections`, `refineable`,
-  `http_client`, `http_client_tls`, `path`, `reqwest_client`, `scheduler`,
-  `sum_tree`, `util`, `util_macros`, `tooling/perf`), and the build
-  configuration remain.
-- The upstream `ztracing`, `ztracing_macro`, and `zlog` crates (GPL-3.0-or-later)
-  have been removed entirely, along with their few call sites: the
-  `#[ztracing::instrument]` profiling attributes in `gpui` and `sum_tree` and a
-  test-only logger hook in `sum_tree`.
-- The root workspace manifest, `.cargo` config, and repository scaffolding were
-  trimmed accordingly.
+- Only the crates and the build configuration are kept. Upstream's repository
+  scaffolding (CI workflows, website, documentation book, agent skills, release
+  notes) has been removed.
+- While it followed the Zed monorepo, everything unrelated to GPUI was removed,
+  including the GPL-3.0-or-later `ztracing`, `ztracing_macro`, and `zlog`
+  crates and their call sites.
+- The root workspace manifest adds the `gpui_base` and `gpui_shader` members
+  and the dependencies the changes below need.
 - Wide-gamut image rendering was added: `RenderImageWide` (premultiplied RGBA
   f16, extended sRGB) with `Window::paint_image_wide` / `drop_image_wide`, an
   `AtlasTextureKind::PolychromeWide` half-float atlas on every backend, an
@@ -105,12 +104,16 @@ source (`zed-industries/zed`):
 - `crates/gpui_base` is the `gpui-base` crate of
   [`longbridge/gpui-component`](https://github.com/longbridge/gpui-component)
   (Apache-2.0, copyright Longbridge), brought in with its history through the
-  `vendor/gpui-component` branch. It builds against the GPUI crates of this repository instead of
-  the `gpui-pre-*` snapshots upstream uses. Its changes from upstream: struct
+  `vendor/gpui-component` branch. It builds against the GPUI crates of this
+  repository instead of the ones upstream takes from crates.io. Its changes from upstream: struct
   literals of `ContentMask` fill the new `corner_radii` field, small adaptations
   to GPUI API differences, and a `DockAreaRenderer::closed_dock_extent` hook that
-  lets a dock renderer decide how much room a closed dock keeps. The root
-  workspace takes `lsp-types` from crates.io for it instead of Zed's fork.
+  lets a dock renderer decide how much room a closed dock keeps.
+- On Windows, upstream's file drag-out (`WM_GPUI_START_EXTERNAL_DRAG` and
+  `SHDoDragDrop`) is replaced by the fork's own `DoDragDrop` session, which
+  also carries `ExternalDragPayload::AppPrivate` and reports session moves.
+  The DirectX offscreen renderer upstream uses for tests reads back an 8-bit
+  scene target, while windows keep the wide-gamut path above.
 - Pen input was added: `PenEvent` (coalesced samples with pressure, tilt,
   rotation, timestamps, predicted and provisional samples), `PenGestureEvent`,
   `on_pen` / `capture_pen` listeners, and per-stroke claiming in `Window`, so a
@@ -178,8 +181,8 @@ affiliated with or endorsed by Zed Industries.
 
 ## Upstream
 
-The `upstream` remote tracks `zed-industries/zed`. Only GPUI-related changes are
-merged from upstream. `crates/gpui_base` follows `longbridge/gpui-component`
+The `upstream` remote tracks `zed-industries/gpui`. Its crates and build
+configuration are merged from upstream. `crates/gpui_base` follows `longbridge/gpui-component`
 through the `kit-upstream` remote. The merge workflow, conflict-resolution rules, and the
 mandatory post-merge license audit (`script/check-licenses`) are documented in
 [UPSTREAM.md](UPSTREAM.md).

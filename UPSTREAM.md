@@ -1,7 +1,16 @@
 # Upstream merge policy
 
-This repository is a fork of `zed-industries/zed`, trimmed down to GPUI. It does
-not track the whole upstream tree; **only GPUI-related changes are brought in.**
+This repository is a fork of [`zed-industries/gpui`](https://github.com/zed-industries/gpui),
+the standalone GPUI repository. It brings in the crates and the build
+configuration, not the repository scaffolding (CI workflows, website, docs
+book, agent skills, release notes).
+
+Until 2026-12-13 it followed the `zed-industries/zed` monorepo, which moved
+GPUI out in Zed #68052. The new repository has rewritten history with no common
+ancestor, so `3f62d3a9bf` joins the two with an `ours` merge of
+`zed-industries/gpui` `2383c13188`, whose crates match Zed `5e63e6da9f`, the
+last Zed commit this fork merged. Later merges follow `zed-industries/gpui`
+directly. `git blame` reaches both histories.
 
 It also carries a second upstream: `crates/gpui_base` is the `gpui-base` crate
 of `longbridge/gpui-component`, followed through a vendor branch. See
@@ -9,9 +18,9 @@ of `longbridge/gpui-component`, followed through a vendor branch. See
 
 ## Branch structure
 
-`main` is the trunk of this fork. There is no mirror branch for Zed. To refer
-to the upstream state, use the `upstream/main` remote-tracking ref after
-`git fetch upstream`.
+`main` is the trunk of this fork. There is no mirror branch for upstream. To
+refer to the upstream state, use the `upstream/main` remote-tracking ref after
+`git fetch upstream` (`https://github.com/zed-industries/gpui.git`).
 
 `vendor/gpui-component` is gpui-component's own history, reduced to
 `crates/base` and never edited by hand. `main` merges it. See
@@ -24,13 +33,14 @@ to the upstream state, use the `upstream/main` remote-tracking ref after
   Manual merges follow the same procedure.
 - If you only need a single small fix, prefer `git cherry-pick -x <sha>` over a
   merge (`-x` records the source sha in the commit message).
-- Only changes touching the remaining crates (`crates/*`, `tooling/perf`) are
-  relevant. Everything else resolves as a deletion anyway.
+- Only changes to `crates/`, `assets/` and the root build configuration
+  (`Cargo.toml`, `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`,
+  `.cargo`, `.config`) are relevant. Everything else resolves as a deletion.
 
 ## Merge procedure
 
-Run `script/sync-upstream` on a clean checkout of a work branch. It adds the
-`upstream` remote if missing, stops if nothing relevant changed (see
+Run `script/sync-upstream` on a clean checkout of a work branch. It adds or
+repoints the `upstream` remote, stops if nothing relevant changed (see
 [Automated daily sync](#automated-daily-sync), step 1), merges `upstream/main`,
 does the mechanical part of the categories below, and commits with the default
 message if nothing is left. It also prints the files this fork modified that
@@ -44,61 +54,52 @@ resolve what it lists, run `cargo metadata --format-version 1 >/dev/null` so
 
 Conflicts fall into three categories:
 
-1. **Modify/delete conflicts on removed paths** (the vast majority)
-   Upstream modified a file we deleted. The script deletes them all again
-   (`DU`). Files that upstream *added* under a removed path arrive staged as
-   `A`; the script removes every addition outside the crates this repository
-   has and new `crates/gpui*` crates.
-
-   A new upstream `crates/gpui*` crate is kept but not added to the workspace;
-   the script reports it and exits 2. Decide on it with
-   [When upstream adds a new in-repo dependency](#when-upstream-adds-a-new-in-repo-dependency).
-   Upstream can also delete a crate we keep (`media` was replaced by `objc2`
-   bindings in `4b47ceb9d3`); follow upstream and drop it from `members`.
+1. **Repository scaffolding**
+   Upstream modified a file this fork deleted (`DU`): the script deletes it
+   again. Files upstream *added* outside `crates/` and `assets/` are removed.
+   The root `README.md` is the fork's and keeps our side.
+   A new upstream crate under `crates/` is kept but not added to the
+   workspace; the script reports it and exits 2. Decide on it with
+   [When upstream adds a new crate](#when-upstream-adds-a-new-crate).
 
 2. **Root `Cargo.toml` / `Cargo.lock`**
-   Resolve `Cargo.toml` by hand: keep our trimmed members/default-members/patch
-   sections, and accept dependency entries upstream added or updated, except
-   the entries [gpui-base](#gpui-base) owns.
-   The script takes our `Cargo.lock` and regenerates it with `cargo metadata`
-   before committing, so the committed lock matches the manifests.
+   The root manifest is upstream's, plus:
+   - the members `crates/gpui_base` and `crates/gpui_shader`,
+   - `gpui_shader`, `naga` and `wintab` for the fork's own changes,
+   - the keys [gpui-base](#gpui-base) owns.
+   Accept everything else upstream changes. The script takes our `Cargo.lock`
+   and regenerates it with `cargo metadata` before committing, so the
+   committed lock matches the manifests.
 
-3. **GPL remnants reappearing**
-   Upstream keeps using its GPL crates (`ztracing`, `ztracing_macro`, `zlog`),
-   so they may come back with every merge.
-   - A resurrected directory such as `crates/ztracing` is removed by the script
-     with the other paths outside the kept crates.
-   - New `#[ztracing::instrument]` call sites surface as compile errors. Remove
-     the attributes and the `use ztracing::instrument;` lines, then drop the
-     `ztracing`/`tracing` dependencies and the `cargo-machete` ignore entries
-     from the affected crate's `Cargo.toml`.
-   - `zlog` was only used as a test logger hook; delete the hook block.
+3. **Fork changes**
+   Upstream changed code the fork also changed. Take upstream's structure and
+   reapply the fork change on top of it; `studio-docs/gpui/` describes each
+   one. Upstream's own tests and benches can also stop compiling against the
+   fork's types: a `ContentMask` literal needs `..Default::default()`, a
+   `pad` field the fork replaced with `corner_smoothing` takes `0.`, and a
+   match on `AtlasTextureKind` needs `PolychromeWide`.
 
-## When upstream adds a new in-repo dependency
-
-If GPUI starts depending on a new crate inside the monorepo:
+## When upstream adds a new crate
 
 1. Check the crate's `license` field and `LICENSE-*` files. **Only Apache-2.0 is
-   allowed.** If it is GPL-family, do not bring it in; strip the call sites or
-   write a replacement, as was done for `ztracing`.
-2. If it is Apache, restore it with `git checkout upstream/main -- crates/<name>`
-   and add it to `members` and `workspace.dependencies` in the root `Cargo.toml`.
+   allowed.**
+2. Add it to `members` if it is in upstream's `members`. Its
+   `workspace.dependencies` entry arrives with upstream's manifest.
 
 ## Post-merge verification (mandatory)
 
 Run `script/verify`. It prints one line per check and exits 1 if any check
 failed or was skipped:
 
-- `cargo check --workspace`, `cargo test -p sum_tree -p gpui`, and
+- `cargo check --workspace`, `cargo test -p gpui_sum_tree -p gpui`, and
   `script/check-licenses` (full license audit, see below),
-- `gpui_macos`, `gpui_ios` (with `runtime_shaders`) and `gpui-base` for
-  `aarch64-apple-darwin` and `aarch64-apple-ios`. Off Apple hosts this needs
-  the temporary edit described in [Automated daily sync](#automated-daily-sync)
-  step 3; the script applies it and reverts it, and reports a skip if it no
-  longer applies,
-- `gpui_windows` for `x86_64-pc-windows-msvc`. A failure caused by a missing
-  Windows build tool (for example `llvm-rc` for gpui's resource file) is
-  reported as *unverified*, not failed.
+- `gpui_platform_macos`, `gpui_platform_ios` (with `runtime_shaders`) and
+  `gpui-base` for `aarch64-apple-darwin` and `aarch64-apple-ios`, with
+  `DOCS_RS=1` so `gpui_platform_apple`'s build script writes placeholder
+  shaders instead of running the Metal compiler,
+- `gpui_platform_windows` for `x86_64-pc-windows-msvc`. A failure caused by a
+  missing Windows build tool (for example `llvm-rc` for gpui's resource file)
+  is reported as *unverified*, not failed.
 
 Logs go to `$VERIFY_LOG_DIR` or a new temporary directory.
 
@@ -111,16 +112,16 @@ modification notice in the README (§4(b)) still covers the new changes.
 
 - Do not put app-specific hacks into this repository that upstream does not
   have. Patches must be general-purpose features.
-- Do not keep GPL code around "to clean up later". It must be zero lines at
-  every merge commit.
+- Do not keep application crates here (an HTTP client, an async runtime
+  bridge). Applications that use GPUI provide those.
 
 ## gpui-base
 
 `crates/gpui_base` is `crates/base` of
 [`longbridge/gpui-component`](https://github.com/longbridge/gpui-component).
-Upstream builds it against the `gpui-pre-*` snapshots on crates.io; here it
-builds against the crates of this repository. Nothing else from gpui-component
-is brought in.
+Upstream builds it against the GPUI crates published on crates.io from
+`zed-industries/gpui`; here it builds against the crates of this repository.
+Nothing else from gpui-component is brought in.
 
 Upstream's commits are kept as they are, with their original hashes:
 
@@ -151,10 +152,10 @@ A merge must keep all of them:
 
 1. **Rounded content masks.** Every `gpui::ContentMask` struct literal needs
    `..Default::default()` for `corner_radii`.
-2. **GPUI API drift.** This repository follows Zed `main` daily, so it can be
-   ahead of the snapshot upstream compiles against. Minimal source adaptations
-   for those differences live here. Prefer the shape Zed's own callers use for
-   the new API.
+2. **GPUI API drift.** This repository follows `zed-industries/gpui` `main`
+   daily, so it can be ahead of the release upstream compiles against. Minimal
+   source adaptations for those differences live here. Prefer the shape
+   upstream GPUI's own callers use for the new API.
 3. **Closed dock extent hook.** `DockAreaRenderer::closed_dock_extent` in
    `src/dock/dock_area.rs` lets a renderer decide how much room a closed dock
    keeps. Its default returns `CLOSED_BOTTOM_STRIP` for the bottom dock and zero
@@ -170,18 +171,19 @@ A merge must keep all of them:
 `crates/gpui_base/Cargo.toml` is never edited. It names its dependencies with
 `workspace = true`, and the root `Cargo.toml` provides those keys:
 
-- `gpui`, `gpui_macros`, `gpui_platform`, `reqwest_client`: the crates of this
-  repository, already in `[workspace.dependencies]`.
-- `lsp-types`, `ropey`, `instant`, `sum-tree`, `gpui-fast`,
-  `gpui-fast-platform`: copied from gpui-component's root `Cargo.toml`
-  (`git show kit-upstream/main:Cargo.toml`). `lsp-types` replaces Zed's git
-  fork, which `gpui-base` does not compile against and no other crate here
-  uses. When a Zed merge changes one of these keys, keep ours.
-- Every other key it uses is shared with the Zed entries.
+- `gpui`, `gpui_macros`, `gpui_platform`: the crates of this repository,
+  already in `[workspace.dependencies]`.
+- `sum-tree`: points at this repository's `crates/sum_tree` (package
+  `gpui_sum_tree`, the package upstream names).
+- `lsp-types`, `ropey`, `smol`, `tracing`, `gpui-fast`, `gpui-fast-platform`:
+  copied from gpui-component's root `Cargo.toml`
+  (`git show kit-upstream/main:Cargo.toml`). When an upstream GPUI merge
+  changes one of these keys, keep ours.
+- Every other key it uses is shared with the GPUI entries.
 
 When upstream starts using a workspace key the root does not have, add it with
-upstream's value. If the key names a `gpui-pre-*` package that this repository
-has a crate for, point it at that crate instead.
+upstream's value. If the key names a GPUI package that this repository has a
+crate for, point it at that crate instead.
 
 ### Merging gpui-base
 
@@ -226,29 +228,22 @@ A scheduled Claude Code cloud agent runs this once a day in a Linux sandbox.
 
 1. **Skip when nothing relevant changed.** `script/sync-upstream` does this:
    with `BASE=$(git merge-base HEAD upstream/main)`, if
-   `git diff --quiet $BASE upstream/main -- $(git ls-tree -d --name-only HEAD crates/) 'crates/gpui*' tooling/perf rust-toolchain.toml`
+   `git diff --quiet $BASE upstream/main -- crates assets Cargo.toml rust-toolchain.toml rustfmt.toml clippy.toml .cargo .config`
    succeeds, it stops without merging.
 2. **Merge** with `script/sync-upstream` on a work branch, keeping its default
    merge message (`Merge remote-tracking branch 'upstream/main'`). On exit 2,
    resolve what it lists as in [Merge procedure](#merge-procedure); fixes made
-   during the merge go into the merge commit. New upstream `crates/gpui*`
-   crates are added to `members`/`workspace.dependencies` only if they and all
-   their in-repo dependencies are Apache-2.0.
-3. **Verify** with `script/verify`. Off Apple hosts it type-checks the Apple
-   crates without any Apple SDK through a temporary edit:
-   `gpui_apple/build.rs` gates itself on the *host* OS, so on Linux it emits
-   nothing and the check fails on `stitched_shaders.metal`. The edit makes
-   `main` test `CARGO_CFG_TARGET_OS` for `macos`/`ios` at runtime instead of the
-   `#[cfg]`s, and makes `cbindgen` a plain `[build-dependencies]` entry. The
-   script reverts it, so it is never committed. Errors there are real failures.
+   during the merge go into the merge commit. New upstream crates are added to
+   `members` only if they are Apache-2.0.
+3. **Verify** with `script/verify`. It type-checks the Apple crates without
+   any Apple SDK through `DOCS_RS=1`. Errors there are real failures.
 4. **Land on `main` directly** only if all of these hold:
    - no content conflict (`UU`/`AA`) outside the root `Cargo.toml`/`Cargo.lock`,
      and no hand edit to source beyond the mechanical steps of the merge
      procedure (e.g. fixing code that auto-merged but no longer compiles),
    - every Linux check passes,
-   - no license decision was needed (no new non-`gpui*` in-repo crate, no new
-     copyleft dependency, no GPL removal beyond deleting resurrected directories
-     and `ztracing` attributes),
+   - no license decision was needed (no new non-Apache crate, no new copyleft
+     dependency),
    - no file the fork modified that upstream also changed (the list
      `script/sync-upstream` prints) is in a platform crate that could not be
      compiled in step 3.
