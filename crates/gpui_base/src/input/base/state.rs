@@ -1420,12 +1420,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
-    /// Replace the entire text content while preserving undo history.
+    /// Replace the entire text content.
     ///
-    /// Unlike [`set_value`](Self::set_value), this method records the
-    /// replacement in the undo stack, allowing the user to undo/redo
-    /// the change. The selection is placed at the end of the new text
-    /// for single-line inputs, or cleared (0..0) for multi-line inputs.
+    /// For editable inputs, this method records the replacement in the undo
+    /// stack, allowing the user to undo or redo the change. The selection is
+    /// placed at the end of the new text for single-line inputs, or cleared
+    /// (0..0) for multi-line inputs.
     ///
     /// Use this when programmatically replacing the full text but the
     /// user should still be able to undo the operation — e.g. formatting.
@@ -1447,6 +1447,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     ///
     /// The `disabled` and `readonly` modes only reject the changes made by the
     /// user, the programmatic APIs must always be able to update the text.
+    /// The undo manager continues to respect the original editability.
     pub(super) fn with_edits_allowed(&mut self, f: impl FnOnce(&mut Self)) {
         let (was_disabled, was_readonly) = (self.disabled, self.readonly);
         (self.disabled, self.readonly) = (false, false);
@@ -1546,15 +1547,18 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[allow(unused)]
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self.undo_manager.set_enabled(self.is_editable());
         self
     }
 
+    /// Set disabled mode. Disabling the input clears its undo and redo history.
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         if self.disabled == disabled {
             return;
         }
 
         self.disabled = disabled;
+        self.undo_manager.set_enabled(self.is_editable());
         if disabled {
             M::hide_context_menu(self, cx);
             M::clear_inline_completion(self, cx);
@@ -1572,15 +1576,18 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[allow(unused)]
     pub(crate) fn readonly(mut self, readonly: bool) -> Self {
         self.readonly = readonly;
+        self.undo_manager.set_enabled(self.is_editable());
         self
     }
 
+    /// Set read-only mode. Making the input read-only clears its undo and redo history.
     pub fn set_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
         if self.readonly == readonly {
             return;
         }
 
         self.readonly = readonly;
+        self.undo_manager.set_enabled(self.is_editable());
         if readonly {
             M::hide_context_menu(self, cx);
             M::clear_inline_completion(self, cx);
@@ -2162,9 +2169,17 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         let mut current_indent = String::new();
         let mut next_indent = String::new();
-        let line_end_affinity = self.line_end_affinity_at(offset);
-        let current_line_start_pos = self.start_of_line_at(offset, line_end_affinity);
-        let next_line_start_pos = self.end_of_line_at(offset, line_end_affinity);
+        let row = self.text.offset_to_point(offset).row;
+        let current_line_start_pos = self.text.line_start_offset(row);
+        let line_end_pos = self.text.line_end_offset(row);
+        // The next line starts after this line's ending.
+        let mut next_line_start_pos = line_end_pos;
+        if self.text.char_at(next_line_start_pos) == Some('\r') {
+            next_line_start_pos += 1;
+        }
+        if self.text.char_at(next_line_start_pos) == Some('\n') {
+            next_line_start_pos += 1;
+        }
         for c in self.text.slice(current_line_start_pos..).chars() {
             if !c.is_whitespace() {
                 break;
@@ -2185,7 +2200,17 @@ impl<M: InputModeKind> InputBaseState<M> {
             next_indent.push(c);
         }
 
-        if next_indent.len() > current_indent.len() {
+        // Compare by width: a tab is one byte but reaches the next tab stop.
+        let tab = self.mode.tab_size();
+        let indent_width = |start: usize, indent: &str| {
+            if indent.is_empty() {
+                return 0;
+            }
+            tab.indent_count(&self.text.slice(start..start + indent.len()))
+        };
+        if indent_width(next_line_start_pos, &next_indent)
+            > indent_width(current_line_start_pos, &current_indent)
+        {
             return next_indent;
         }
 
@@ -2210,7 +2235,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                         }
                     }
                 } else {
-                    let line_after = self.text.slice(offset..next_line_start_pos).to_string();
+                    let line_after = self.text.slice(offset..line_end_pos).to_string();
                     if rules.closes_indent(&line_after) {
                         let tab = self.mode.tab_size();
                         if current_indent.ends_with('\t') {
@@ -2473,7 +2498,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             |s, offset| {
                 let mut start = s.start_of_line_at(offset, s.line_end_affinity_at(offset));
                 if start == offset {
-                    start = start.saturating_sub(1);
+                    // Keep a CRLF line break whole: take both of its bytes.
+                    start = s.cursor_boundary(start.saturating_sub(1), Bias::Left);
                 }
                 start..offset
             },
@@ -2493,8 +2519,22 @@ impl<M: InputModeKind> InputBaseState<M> {
             EditIntent::Atomic,
             |s, offset| {
                 let mut end = s.end_of_line_at(offset, s.line_end_affinity_at(offset));
+                // A CRLF line ends after its `\r`. Stop before the pair so a
+                // delete at the line edge takes the whole break, not half.
+                if end > offset
+                    && s.text.char_at(end) == Some('\n')
+                    && s.text.char_at(end - 1) == Some('\r')
+                {
+                    end -= 1;
+                }
                 if end == offset {
-                    end = (end + 1).clamp(0, s.text.len());
+                    end = if s.text.char_at(offset) == Some('\r')
+                        && s.text.char_at(offset + 1) == Some('\n')
+                    {
+                        offset + 2
+                    } else {
+                        (offset + 1).min(s.text.len())
+                    };
                 }
                 offset..end
             },
@@ -3723,7 +3763,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.selections.is_single() {
             self.selections.merge_overlapping();
         }
-        let lines: Vec<String> = new_text.split('\n').map(|s| s.to_string()).collect();
+        // A CRLF clipboard puts a `\r` before every `\n`. The `\n` separates
+        // the lines, so the `\r` belongs to the separator: a line handed to one
+        // cursor is inserted inline and must not carry half a line break.
+        let lines: Vec<String> = new_text
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+            .collect();
         let count = self.selections.len();
         if count > 1 && lines.len() == count {
             let mut selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
@@ -5612,8 +5658,10 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
         let selection_before = *self.active_selection();
 
-        let starts_composition = self.ime_marked_range.is_none();
-        if starts_composition {
+        // A change in editability can discard the transaction for a live preedit.
+        let opens_transaction =
+            self.ime_marked_range.is_none() || !self.undo_manager.has_open_transaction();
+        if opens_transaction {
             // Even a canceled preedit separates the typing gestures on either
             // side; its no-op transaction must not reconnect those gestures.
             self.undo_manager.break_transaction_coalescing();
@@ -5660,7 +5708,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 && self.is_valid_input(&old_text.to_string(), cx)
             {
                 self.text = old_text;
-                if starts_composition {
+                if opens_transaction {
                     self.undo_manager.commit_transaction();
                 }
                 return;
@@ -6138,6 +6186,7 @@ mod tests {
             });
         });
         assert_eq!(state.read_with(cx, |state, _| state.value()), "updated🦀");
+        assert!(state.read_with(cx, |state, _| state.undo_manager.has_undos()));
         assert_eq!(changes.get(), 1);
         for disabled in [false, true] {
             cx.update(|window, cx| {
@@ -6163,14 +6212,15 @@ mod tests {
             window.draw(cx).clear(cx);
             window.dispatch_action(Box::new(Undo), cx);
         });
-        assert_eq!(state.read_with(cx, |state, _| state.value()), "initial");
+        assert_eq!(state.read_with(cx, |state, _| state.value()), "updated🦀");
+        let masked_action = gpui::accesskit::ActionData::Value("masked🦀".into());
         cx.update(|window, cx| {
             state.update(cx, |state, cx| {
                 state.set_masked(true, window, cx);
-                state.handle_accessibility_set_value(Some(&action), window, cx);
+                state.handle_accessibility_set_value(Some(&masked_action), window, cx);
             });
         });
-        assert_eq!(state.read_with(cx, |state, _| state.value()), "updated🦀");
+        assert_eq!(state.read_with(cx, |state, _| state.value()), "masked🦀");
     }
 
     #[gpui::test]
@@ -9736,6 +9786,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_line_deletes_do_not_split_crlf(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                // Delete at the end of a CRLF line joins the next line, as it
+                // does for LF, instead of removing only the `\r`.
+                state.set_value("one\r\ntwo", window, cx);
+                state.set_selected_range(3..3, cx);
+                state.delete_to_end_of_line(&DeleteToEndOfLine, window, cx);
+                assert_eq!(state.value(), "onetwo");
+
+                // Backspace at the start of a line removes the whole break,
+                // not only the `\n`.
+                state.set_value("one\r\ntwo", window, cx);
+                state.set_selected_range(5..5, cx);
+                state.delete_to_beginning_of_line(&DeleteToBeginningOfLine, window, cx);
+                assert_eq!(state.value(), "onetwo");
+
+                // In the middle of a line only its content goes, and the
+                // line ending stays a CRLF pair.
+                state.set_value("one\r\ntwo", window, cx);
+                state.set_selected_range(1..1, cx);
+                state.delete_to_end_of_line(&DeleteToEndOfLine, window, cx);
+                assert_eq!(state.value(), "o\r\ntwo");
+            });
+        });
+    }
+
+    #[gpui::test]
     fn test_masked_input_disables_the_copy_context_menu_items(cx: &mut TestAppContext) {
         let input_view = InputView::build(cx, |state| state);
         let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
@@ -9826,6 +9908,65 @@ mod tests {
                 assert_eq!(state.selected_range(), 0..6);
                 state.redo(&Redo, window, cx);
                 assert_eq!(state.value(), "line one\nline two\n第三行");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_readonly_textarea_does_not_record_programmatic_edits(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state.readonly(true));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("first\nold", window, cx);
+                state.set_selected_range(6..9, cx);
+                state.replace("new", window, cx);
+                state.insert("\nlast", window, cx);
+                assert_eq!(state.value(), "first\nnew\nlast");
+                assert!(!state.undo_manager.has_undos());
+
+                state.replace_all("replacement", window, cx);
+                assert_eq!(state.value(), "replacement");
+                assert!(!state.undo_manager.has_undos());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_leaving_editable_mode_clears_undo_and_redo(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("original", window, cx);
+                state.insert(" one", window, cx);
+                state.insert(" two", window, cx);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "original one");
+                assert!(state.undo_manager.has_undos());
+
+                state.set_readonly(true, cx);
+                assert!(!state.undo_manager.has_undos());
+                state.set_disabled(true, cx);
+                state.set_readonly(false, cx);
+                state.insert(" disabled", window, cx);
+                assert_eq!(state.value(), "original one disabled");
+                assert!(!state.undo_manager.has_undos());
+
+                state.set_disabled(false, cx);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "original one disabled");
+
+                state.insert(" editable", window, cx);
+                assert_eq!(state.value(), "original one disabled editable");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "original one disabled");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "original one disabled editable");
             });
         });
     }
@@ -10930,6 +11071,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_undo_manager_composition_resumes_after_readonly(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("a", window, cx);
+                state.replace_and_mark_text_in_range(None, "s", None, window, cx);
+                state.set_readonly(true, cx);
+                state.set_readonly(false, cx);
+                state.replace_and_mark_text_in_range(None, "sh", None, window, cx);
+                state.replace_text_in_range(None, "是", window, cx);
+                assert_eq!(state.value(), "a是");
+
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "as");
+                assert!(!state.undo_manager.has_undos());
+            });
+        });
+    }
+
+    #[gpui::test]
     fn test_undo_manager_consecutive_compositions_are_separate_groups(cx: &mut TestAppContext) {
         let input_view = InputView::build(cx, |state| state);
         let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
@@ -11215,6 +11379,76 @@ mod tests {
                 state.undo(&Undo, window, cx);
                 state.redo(&Redo, window, cx);
                 assert_eq!(state.selected_range(), selection_after_edit);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn initial_folds_apply_once_as_candidates_arrive(cx: &mut TestAppContext) {
+        use crate::input::FoldRange;
+
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_value("a\nb\nc\nd\ne\nf\ng\nh\ni\nj", window, cx);
+                let outer = FoldRange::new(0, 5);
+                let nested = FoldRange::new(2, 4);
+                let sibling = FoldRange::new(6, 9);
+                state.apply_highlighter_fold_candidates(vec![outer, nested], cx);
+                assert!(state.set_folded(0, true, cx));
+                state.set_initial_folded_lines([2, 2, 6, usize::MAX], cx);
+                assert_eq!(state.display_map.folded_ranges(), &[outer, nested]);
+
+                assert!(state.set_folded(2, false, cx));
+                state.apply_highlighter_fold_candidates(vec![outer, nested, sibling], cx);
+                assert_eq!(state.display_map.folded_ranges(), &[outer, sibling]);
+                assert!(state.display_map.is_buffer_line_hidden(7));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn initial_folds_can_be_replaced_or_cancelled_before_parsing(cx: &mut TestAppContext) {
+        use crate::input::FoldRange;
+
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                let first = FoldRange::new(0, 3);
+                let second = FoldRange::new(4, 7);
+                state.set_value("a\nb\nc\nd\ne\nf\ng\nh", window, cx);
+                state.set_initial_folded_lines([0], cx);
+                state.set_initial_folded_lines([4], cx);
+                state.apply_highlighter_fold_candidates(vec![first, second], cx);
+                assert_eq!(state.display_map.folded_ranges(), &[second]);
+
+                state.apply_highlighter_fold_candidates(vec![], cx);
+                state.set_initial_folded_lines([0], cx);
+                state.unfold_all(cx);
+                state.apply_highlighter_fold_candidates(vec![first], cx);
+                assert!(state.display_map.folded_ranges().is_empty());
+
+                state.apply_highlighter_fold_candidates(vec![], cx);
+                state.set_initial_folded_lines([0], cx);
+                state.set_value("w\nx\ny\nz", window, cx);
+                state.apply_highlighter_fold_candidates(vec![first], cx);
+                assert!(state.display_map.folded_ranges().is_empty());
+
+                state.apply_highlighter_fold_candidates(vec![], cx);
+                state.set_initial_folded_lines([0], cx);
+                state.insert("new\n", window, cx);
+                state.apply_highlighter_fold_candidates(vec![first], cx);
+                assert!(state.display_map.folded_ranges().is_empty());
+
+                state.apply_highlighter_fold_candidates(vec![], cx);
+                state.set_initial_folded_lines([0], cx);
+                state.set_folding(false, window, cx);
+                state.set_initial_folded_lines([0], cx);
+                state.set_folding(true, window, cx);
+                state.apply_highlighter_fold_candidates(vec![first], cx);
+                assert!(state.display_map.folded_ranges().is_empty());
             });
         });
     }
@@ -14191,6 +14425,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_literal_tab_inserts_at_every_cursor(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        setup_cursors(&mut cx, &input, "|1\n|2");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_indent_with_tab(false, cx);
+                state.indent_inline(&IndentInline, window, cx);
+            });
+        });
+        // As when indenting, no cursor is dropped and each gets the tab.
+        assert_cursors(&mut cx, &input, "\t|1\n\t|2");
+    }
+
+    #[gpui::test]
+    fn test_literal_tab_leaves_a_readonly_input_alone(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        setup_cursors(&mut cx, &input, "|1\n|2");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_indent_with_tab(false, cx);
+                state.set_readonly(true, cx);
+                state.indent_inline(&IndentInline, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|1\n|2");
+    }
+
+    #[gpui::test]
     fn test_multi_cursor_indent_then_outdent_roundtrips(cx: &mut TestAppContext) {
         let view = multi_line(cx);
         let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
@@ -14583,6 +14851,29 @@ mod tests {
         assert_cursors(&mut cx, &input, "x|1\ny|2\nz|3");
     }
 
+    /// A CRLF clipboard still pastes one line per cursor: the `\r` before each
+    /// `\n` belongs to the separator, not to the line inserted at a cursor.
+    #[gpui::test]
+    fn test_multi_cursor_paste_distributes_crlf_lines(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        setup_cursors(&mut cx, &input, "|1\n|2");
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("x\r\ny".to_string()));
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.paste(&Paste, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "x|1\ny|2");
+        input.read_with(&cx, |state, _| {
+            assert!(!state.value().contains('\r'), "{:?}", state.value());
+        });
+    }
+
     #[gpui::test]
     fn test_paste_without_text_leaves_the_selection_alone(cx: &mut TestAppContext) {
         use gpui::{ClipboardEntry, Image, ImageFormat};
@@ -14774,6 +15065,44 @@ mod tests {
                 assert_eq!(sub_line, 0);
                 assert!(pos.is_some());
                 assert!(pos.unwrap().x > line_number_width);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn enter_keeps_a_deeper_next_line_indent(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "  foo|\n      bar");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.enter(
+                    &Enter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "  foo\n      |\n      bar");
+    }
+
+    #[gpui::test]
+    fn indent_of_next_line_compares_indentation_by_width(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::build_editor(cx, |state| {
+            state.tab_size(TabSize {
+                tab_size: 4,
+                hard_tabs: false,
+            })
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "  foo|\n\tbar");
+        cx.update(|_, cx| {
+            view.input.update(cx, |state, _| {
+                let offset = state.cursor();
+                assert_eq!(state.indent_of_next_line_at(offset), "\t");
             });
         });
     }
@@ -15215,6 +15544,27 @@ impl InputBaseState<crate::input::EditorMode> {
             self.display_map.clear_folds();
         }
         cx.notify();
+    }
+
+    /// Fold the candidates starting on these zero-based buffer lines once they are available.
+    ///
+    /// Call after loading the document with [`Self::set_value`]. Known candidates
+    /// fold immediately. Each remaining request is consumed when its candidate
+    /// arrives, so a later parse respects manual unfolding. Calling again replaces
+    /// the outstanding requests and preserves existing folds. Out-of-bounds lines
+    /// are ignored. Editing or replacing the text, disabling folding, or issuing
+    /// a bulk folding command cancels outstanding requests.
+    pub fn set_initial_folded_lines(
+        &mut self,
+        lines: impl IntoIterator<Item = usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode.is_folding() {
+            let line_count = self.text.lines_len();
+            self.display_map
+                .set_initial_folded_lines(lines.into_iter().filter(|line| *line < line_count));
+            cx.notify();
+        }
     }
 
     /// Fold or unfold the fold candidate that starts at `start_line`

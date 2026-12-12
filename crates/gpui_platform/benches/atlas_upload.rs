@@ -144,7 +144,7 @@ impl Fixture {
                     .chunks_exact(4)
                     .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255])
                     .collect(),
-                AtlasTextureKind::Subpixel => unreachable!(),
+                AtlasTextureKind::Subpixel | AtlasTextureKind::PolychromeWide => unreachable!(),
             };
             assert_eq!(image.as_raw(), &expected);
         }
@@ -190,7 +190,7 @@ fn make_entry(kind: AtlasTextureKind, dimensions: Size<DevicePixels>, index: usi
             image_id: ImageId(index),
             frame_index: 0,
         }),
-        AtlasTextureKind::Subpixel => unreachable!(),
+        AtlasTextureKind::Subpixel | AtlasTextureKind::PolychromeWide => unreachable!(),
     };
     let mut bytes = Vec::new();
     for row in 0..dimensions.height.0 {
@@ -204,7 +204,7 @@ fn make_entry(kind: AtlasTextureKind, dimensions: Size<DevicePixels>, index: usi
                 AtlasTextureKind::Polychrome => {
                     bytes.extend([value, value.wrapping_add(53), value.wrapping_add(107), 255])
                 }
-                AtlasTextureKind::Subpixel => unreachable!(),
+                AtlasTextureKind::Subpixel | AtlasTextureKind::PolychromeWide => unreachable!(),
             }
         }
     }
@@ -219,7 +219,10 @@ fn tile_scene(tile: AtlasTile) -> Scene {
             ScaledPixels(tile.bounds.size.height.0 as f32),
         ),
     };
-    let content_mask = ContentMask { bounds };
+    let content_mask = ContentMask {
+        bounds,
+        ..Default::default()
+    };
     let mut scene = Scene::default();
     match tile.texture_id.kind {
         AtlasTextureKind::Monochrome => scene.insert_primitive(MonochromeSprite {
@@ -238,7 +241,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
         }),
         AtlasTextureKind::Polychrome => scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            corner_smoothing: 0.0,
             tile,
             grayscale: PaddedBool32::from(false),
             opacity: 1.0,
@@ -246,7 +249,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
             content_mask,
             corner_radii: Corners::default(),
         }),
-        AtlasTextureKind::Subpixel => unreachable!(),
+        AtlasTextureKind::Subpixel | AtlasTextureKind::PolychromeWide => unreachable!(),
     }
     scene.finish();
     scene

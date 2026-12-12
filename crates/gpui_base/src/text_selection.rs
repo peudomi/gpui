@@ -5904,7 +5904,10 @@ mod tests {
                 Hitbox {
                     id: HitboxId::placeholder(),
                     bounds,
-                    content_mask: ContentMask { bounds: mask },
+                    content_mask: ContentMask {
+                        bounds: mask,
+                        ..Default::default()
+                    },
                     behavior: HitboxBehavior::Normal,
                 },
                 bounds,
