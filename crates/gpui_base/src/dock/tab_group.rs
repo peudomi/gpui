@@ -347,6 +347,10 @@ impl TabGroup {
         cx.notify();
     }
 
+    pub(crate) fn constraints(&self) -> TabGroupConstraints {
+        self.constraints
+    }
+
     /// Replace everything the container knows about this group's place in the
     /// dock, in one call.
     ///
@@ -584,7 +588,7 @@ impl TabGroup {
             (_, None) => (source, 0),
         };
 
-        self.drop_indicator = Some(DropIndicator::new(
+        let indicator = Some(DropIndicator::new(
             bounds,
             placement,
             from,
@@ -592,6 +596,10 @@ impl TabGroup {
             drag_session_id,
             epoch,
         ));
+        if self.drop_indicator == indicator {
+            return;
+        }
+        self.drop_indicator = indicator;
         cx.notify();
     }
 
@@ -637,11 +645,11 @@ impl TabGroup {
         };
 
         // Dropping a panel back onto its own group is a move only when it
-        // splits out of a group holding more than itself, or when it lands on
+        // splits out of a group showing more than itself, or when it lands on
         // a specific tab slot.
         if drag.source() == self.node
             && ix.is_none()
-            && (placement.is_none() || self.panels.len() == 1)
+            && (placement.is_none() || self.visible_panels(cx).count() <= 1)
         {
             cx.notify();
             return;
@@ -1342,6 +1350,35 @@ mod tests {
         assert!(events.borrow().is_empty());
     }
 
+    /// Splitting the only visible panel out would leave the group holding
+    /// nothing but hidden panels: an invisible slot.
+    #[gpui::test]
+    fn the_last_visible_panel_cannot_split_out_beside_hidden_ones(cx: &mut TestAppContext) {
+        let log = log_of();
+        let (group, panels, cx) = build_group(&log, &["a", "b"], cx);
+        cx.update(|_, cx| {
+            panels[1].update(cx, |panel, cx| panel.set_visible(false, cx));
+        });
+        let events = record_events(&group, cx);
+
+        let drag = DragPanel::new(panel_id(&panels[0], cx), group_node());
+        cx.update(|_, cx| {
+            group.update(cx, |group, cx| {
+                group.sync_drop_placeholder(
+                    content_bounds(),
+                    Some(Placement::Right),
+                    drag.drag_session_id(),
+                    DropPlaceholderBounds::for_placement(content_bounds(), None),
+                    cx,
+                );
+                group.on_drop(&drag, None, true, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(events.borrow().is_empty());
+    }
+
     #[gpui::test]
     fn the_placeholder_replays_only_when_the_target_moves(cx: &mut TestAppContext) {
         let log = log_of();
@@ -1372,6 +1409,35 @@ mod tests {
             moved.to(),
             DropPlaceholderBounds::for_placement(bounds, Some(Placement::Right))
         );
+    }
+
+    /// A drag moving within one drop zone produces the same indicator on
+    /// every move, and must not redraw the group each time.
+    #[gpui::test]
+    fn an_unchanged_drop_indicator_does_not_redraw(cx: &mut TestAppContext) {
+        let log = log_of();
+        let (group, _panels, cx) = build_group(&log, &["a"], cx);
+        let redraws = Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            let redraws = redraws.clone();
+            cx.observe(&group, move |_, _| redraws.set(redraws.get() + 1))
+        });
+
+        let sync = |placement: Option<Placement>, x: f32, cx: &mut VisualTestContext| {
+            let source = DropPlaceholderBounds::new(point(px(x), px(10.)), size(px(96.), px(30.)));
+            cx.update(|_, cx| {
+                group.update(cx, |group, cx| {
+                    group.sync_drop_placeholder(content_bounds(), placement, 42, source, cx)
+                })
+            });
+        };
+
+        sync(Some(Placement::Left), 10., cx);
+        assert_eq!(redraws.get(), 1);
+        sync(Some(Placement::Left), 20., cx);
+        assert_eq!(redraws.get(), 1, "the pointer moved within the same zone");
+        sync(Some(Placement::Right), 30., cx);
+        assert_eq!(redraws.get(), 2, "the target moved");
     }
 
     /// The indicator is hit state, not a latch: a drag cancelled while
