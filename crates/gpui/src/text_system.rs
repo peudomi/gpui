@@ -1,9 +1,11 @@
+mod font_face_info;
 mod font_fallbacks;
 mod font_features;
 mod line;
 mod line_layout;
 mod line_wrapper;
 
+pub use font_face_info::*;
 pub use font_fallbacks::*;
 pub use font_features::*;
 pub use line::*;
@@ -39,6 +41,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// An opaque identifier for a specific font.
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
@@ -67,9 +70,10 @@ pub fn underline_y_offset(line_height: Pixels, ascent: Pixels, descent: Pixels) 
 const MAX_REPORTED_MISSING_GLYPHS: usize = 1024;
 
 /// The spacing behavior required of a fallback font.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum FallbackFontClass {
     /// A proportionally spaced fallback font.
+    #[default]
     Proportional,
     /// A fixed-width fallback font.
     Monospace,
@@ -99,6 +103,67 @@ impl MissingGlyph {
     /// Returns the spacing behavior required of a fallback font.
     pub fn font_class(&self) -> FallbackFontClass {
         self.font_class
+    }
+
+    /// Reports each grapheme cluster of `text` that contains one of `missing_text_indices`, the
+    /// byte indices of glyphs that exhausted font fallback, once.
+    ///
+    /// A cluster's class is `font_class` of the font run the cluster's first missing glyph is in.
+    pub fn for_text_indices(
+        text: &str,
+        font_runs: &[FontRun],
+        missing_text_indices: impl IntoIterator<Item = usize>,
+        font_class: impl Fn(FontId) -> FallbackFontClass,
+    ) -> Vec<Self> {
+        let mut missing_text_indices = missing_text_indices.into_iter().peekable();
+        if missing_text_indices.peek().is_none() {
+            return Vec::new();
+        }
+        let mut missing_text_indices = missing_text_indices.collect::<Vec<_>>();
+        missing_text_indices.sort_unstable();
+        missing_text_indices.dedup();
+
+        let mut font_run_index = 0;
+        let mut font_run_end = font_runs.first().map_or(0, |font_run| font_run.len);
+        let mut missing_glyphs = Vec::new();
+        let mut missing_index = 0;
+        for (grapheme_start, grapheme) in text.grapheme_indices(true) {
+            let grapheme_end = grapheme_start + grapheme.len();
+            while missing_text_indices
+                .get(missing_index)
+                .is_some_and(|text_index| *text_index < grapheme_start)
+            {
+                missing_index += 1;
+            }
+            let Some(&text_index) = missing_text_indices.get(missing_index) else {
+                break;
+            };
+            if text_index >= grapheme_end {
+                continue;
+            }
+
+            while font_run_end <= text_index && font_run_index + 1 < font_runs.len() {
+                font_run_index += 1;
+                let Some(font_run) = font_runs.get(font_run_index) else {
+                    break;
+                };
+                font_run_end += font_run.len;
+            }
+            let class = font_runs
+                .get(font_run_index)
+                .or_else(|| font_runs.last())
+                .map_or(FallbackFontClass::Proportional, |font_run| {
+                    font_class(font_run.font_id)
+                });
+            missing_glyphs.push(Self::new(grapheme.to_owned().into(), class));
+            while missing_text_indices
+                .get(missing_index)
+                .is_some_and(|text_index| *text_index < grapheme_end)
+            {
+                missing_index += 1;
+            }
+        }
+        missing_glyphs
     }
 }
 
@@ -263,8 +328,8 @@ impl TextSystem {
             wrapper_pool: Mutex::default(),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
-                font(".ZedMono"),
-                font(".ZedSans"),
+                font("Lilex"),
+                font("IBM Plex Sans"),
                 font("Helvetica"),
                 font("Segoe UI"),     // Windows
                 font("Ubuntu"),       // Gnome (Ubuntu)
@@ -340,7 +405,7 @@ impl TextSystem {
         lock.iter()
             .filter_map(|(font, result)| match result {
                 CachedFont::Direct(font_id) if *font_id == id => Some(font.clone()),
-                _ => None,
+                CachedFont::Direct(_) | CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
             })
             .next()
     }
@@ -1234,14 +1299,24 @@ impl Eq for RenderGlyphParams {}
 
 impl Hash for RenderGlyphParams {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.font_id.0.hash(state);
-        self.glyph_id.0.hash(state);
-        self.font_size.hash(state);
-        self.subpixel_variant.hash(state);
-        canonical_float_bits(self.scale_factor).hash(state);
-        self.is_emoji.hash(state);
-        self.subpixel_rendering.hash(state);
-        self.dilation.hash(state);
+        let Self {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            scale_factor,
+            is_emoji,
+            subpixel_rendering,
+            dilation,
+        } = self;
+        font_id.0.hash(state);
+        glyph_id.0.hash(state);
+        font_size.hash(state);
+        subpixel_variant.hash(state);
+        canonical_float_bits(*scale_factor).hash(state);
+        is_emoji.hash(state);
+        subpixel_rendering.hash(state);
+        dilation.hash(state);
     }
 }
 
@@ -1381,16 +1456,11 @@ impl FontMetrics {
     }
 }
 
-/// Maps well-known virtual font names to their concrete equivalents.
+/// Maps `.SystemUIFont` to `system`, the platform's UI font family, and returns other names unchanged.
 #[allow(unused)]
 pub fn font_name_with_fallbacks<'a>(name: &'a str, system: &'a str) -> &'a str {
-    // Note: the "Zed Plex" fonts were deprecated as we are not allowed to use "Plex"
-    // in a derived font name. They are essentially indistinguishable from IBM Plex/Lilex,
-    // and so retained here for backward compatibility.
     match name {
         ".SystemUIFont" => system,
-        ".ZedSans" | "Zed Plex Sans" => "IBM Plex Sans",
-        ".ZedMono" | "Zed Plex Mono" => "Lilex",
         _ => name,
     }
 }
@@ -1401,13 +1471,8 @@ pub fn font_name_with_fallbacks_shared<'a>(
     name: &'a SharedString,
     system: &'a SharedString,
 ) -> &'a SharedString {
-    // Note: the "Zed Plex" fonts were deprecated as we are not allowed to use "Plex"
-    // in a derived font name. They are essentially indistinguishable from IBM Plex/Lilex,
-    // and so retained here for backward compatibility.
     match name.as_str() {
         ".SystemUIFont" => system,
-        ".ZedSans" | "Zed Plex Sans" => const { &SharedString::new_static("IBM Plex Sans") },
-        ".ZedMono" | "Zed Plex Mono" => const { &SharedString::new_static("Lilex") },
         _ => name,
     }
 }
@@ -1573,7 +1638,7 @@ mod line_wrapper_pool_tests {
         let text_system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
         let weak_text_system = Arc::downgrade(&text_system);
 
-        let mut wrapper = text_system.line_wrapper(font(".ZedMono"), px(16.));
+        let mut wrapper = text_system.line_wrapper(font("Lilex"), px(16.));
         let fragments = [LineFragment::text("hello world")];
         wrapper
             .wrap_line(&fragments, px(40.), IndentAdjustment::default())
@@ -1621,6 +1686,40 @@ mod missing_glyph_tests {
 
         assert!(reporter.sender.is_closed());
         assert!(reporter.sender.is_empty());
+    }
+
+    #[test]
+    fn missing_glyphs_are_reported_once_per_grapheme_with_their_run_class() {
+        let text = "x\u{0301}ab\u{0301}";
+        let runs = [
+            FontRun {
+                len: "x\u{0301}".len(),
+                font_id: FontId(0),
+            },
+            FontRun {
+                len: "ab\u{0301}".len(),
+                font_id: FontId(1),
+            },
+        ];
+        let font_class = |font_id| {
+            if font_id == FontId(1) {
+                FallbackFontClass::Monospace
+            } else {
+                FallbackFontClass::Proportional
+            }
+        };
+        let b_mark = "x\u{0301}ab".len();
+
+        let missing_glyphs =
+            MissingGlyph::for_text_indices(text, &runs, [b_mark, 0, "x".len(), b_mark], font_class);
+
+        assert_eq!(
+            missing_glyphs,
+            [
+                MissingGlyph::new("x\u{0301}".into(), FallbackFontClass::Proportional),
+                MissingGlyph::new("b\u{0301}".into(), FallbackFontClass::Monospace),
+            ]
+        );
     }
 
     fn missing_glyph_channel() -> (MissingGlyphReporter, MissingGlyphReceiver) {

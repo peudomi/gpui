@@ -17,7 +17,7 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    Action, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem, CursorStyle,
+    Action, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle,
     DummyKeyboardMapper, ForegroundExecutor, GestureTuning, Keymap, Menu, MenuItem,
     PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
@@ -49,7 +49,6 @@ pub struct IosPlatform(Rc<IosPlatformState>);
 
 pub(crate) struct IosPlatformState {
     pub(super) application: IosApplicationState,
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     thermal_observer: RefCell<Option<ProcessInfoObserver>>,
@@ -67,15 +66,14 @@ impl Default for IosPlatform {
 
 impl IosPlatform {
     pub fn new() -> Self {
-        let dispatcher = Arc::new(AppleDispatcher::new());
+        let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
 
         let text_system: Arc<dyn PlatformTextSystem> =
             Arc::new(gpui_platform_apple::AppleTextSystem::new());
 
         let state = Rc::new(IosPlatformState {
             application: IosApplicationState::default(),
-            background_executor: BackgroundExecutor::new(dispatcher.clone()),
-            foreground_executor: ForegroundExecutor::new(dispatcher),
+            foreground_executor,
             text_system,
             thermal_observer: RefCell::new(None),
             power_mode_observer: RefCell::new(None),
@@ -205,10 +203,6 @@ impl Platform for IosPlatform {
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.displays_changed_callback.set(callback);
-    }
-
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.0.background_executor.clone()
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -463,19 +457,25 @@ impl Platform for IosPlatform {
         let url = url.to_string();
         let username = username.to_string();
         let password = password.to_vec();
-        self.background_executor()
+        self.0
+            .foreground_executor
+            .background_executor()
             .spawn(async move { Ok(keychain::write_credentials(&url, &username, &password)?) })
     }
 
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let url = url.to_string();
-        self.background_executor()
+        self.0
+            .foreground_executor
+            .background_executor()
             .spawn(async move { Ok(keychain::read_credentials(&url)?) })
     }
 
     fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
         let url = url.to_string();
-        self.background_executor()
+        self.0
+            .foreground_executor
+            .background_executor()
             .spawn(async move { Ok(keychain::delete_credentials(&url)?) })
     }
 

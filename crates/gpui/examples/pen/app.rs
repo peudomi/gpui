@@ -42,7 +42,7 @@ struct Stats {
     max_pressure: f32,
 }
 
-pub struct PenExample {
+pub(crate) struct PenExample {
     focus_handle: FocusHandle,
     claim: bool,
     strokes: Vec<Stroke>,
@@ -60,7 +60,7 @@ pub struct PenExample {
 }
 
 impl PenExample {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         Self {

@@ -48,29 +48,29 @@ impl std::ops::Deref for WindowsWindow {
     }
 }
 
-pub struct WindowsWindowState {
-    pub origin: Cell<Point<Pixels>>,
-    pub logical_size: Cell<Size<Pixels>>,
-    pub min_size: Option<Size<Pixels>>,
-    pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
-    pub border_offset: WindowBorderOffset,
-    pub window_theme: RefCell<Option<Owned<HTHEME>>>,
-    pub appearance: Cell<WindowAppearance>,
-    pub background_appearance: Cell<WindowBackgroundAppearance>,
-    pub scale_factor: Cell<f32>,
-    pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+pub(crate) struct WindowsWindowState {
+    pub(crate) origin: Cell<Point<Pixels>>,
+    pub(crate) logical_size: Cell<Size<Pixels>>,
+    pub(crate) min_size: Option<Size<Pixels>>,
+    fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
+    pub(crate) border_offset: WindowBorderOffset,
+    pub(crate) window_theme: RefCell<Option<Owned<HTHEME>>>,
+    pub(crate) appearance: Cell<WindowAppearance>,
+    background_appearance: Cell<WindowBackgroundAppearance>,
+    pub(crate) scale_factor: Cell<f32>,
+    pub(crate) restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
-    pub callbacks: Callbacks,
-    pub frame_signal: Arc<PlatformFrameSignal>,
-    pub input_handler: Cell<Option<PlatformInputHandler>>,
-    pub ime_enabled: Cell<bool>,
-    pub pending_surrogate: Cell<Option<u16>>,
-    pub last_reported_modifiers: Cell<Option<Modifiers>>,
-    pub last_reported_capslock: Cell<Option<Capslock>>,
-    pub hovered: Cell<bool>,
-    pub mouse_tracking: Cell<bool>,
-    pub last_visibility: Cell<Option<WindowVisibility>>,
-    pub direct_manipulation: DirectManipulationHandler,
+    pub(crate) callbacks: Callbacks,
+    pub(crate) frame_signal: Arc<PlatformFrameSignal>,
+    pub(crate) input_handler: Cell<Option<PlatformInputHandler>>,
+    pub(crate) ime_enabled: Cell<bool>,
+    pub(crate) pending_surrogate: Cell<Option<u16>>,
+    pub(crate) last_reported_modifiers: Cell<Option<Modifiers>>,
+    pub(crate) last_reported_capslock: Cell<Option<Capslock>>,
+    pub(crate) hovered: Cell<bool>,
+    pub(crate) mouse_tracking: Cell<bool>,
+    pub(crate) last_visibility: Cell<Option<WindowVisibility>>,
+    pub(crate) direct_manipulation: DirectManipulationHandler,
     pub(crate) pen: crate::pen::PenInput,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
@@ -81,15 +81,15 @@ pub struct WindowsWindowState {
     /// from the previous frame),
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
-    pub force_render_pending: Cell<bool>,
+    pub(crate) force_render_pending: Cell<bool>,
 
-    pub click_state: ClickState,
-    pub current_cursor: Cell<Option<HCURSOR>>,
+    pub(crate) click_state: ClickState,
+    pub(crate) current_cursor: Cell<Option<HCURSOR>>,
     /// Shared with [`WindowsPlatformState::cursor_visible`].
-    pub cursor_visible: Arc<AtomicBool>,
-    pub nc_button_pressed: Cell<Option<u32>>,
+    pub(crate) cursor_visible: Arc<AtomicBool>,
+    pub(crate) nc_button_pressed: Cell<Option<u32>>,
 
-    pub display: Cell<WindowsDisplay>,
+    pub(crate) display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
@@ -97,7 +97,7 @@ pub struct WindowsWindowState {
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     last_drag_session_cursor: Cell<Option<(i32, i32)>>,
-    pub mouse_position: Cell<Point<Pixels>>,
+    pub(crate) mouse_position: Cell<Point<Pixels>>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -1091,42 +1091,10 @@ impl PlatformWindow for WindowsWindow {
                         ShowWindowAsync(hwnd, SW_RESTORE).ok().log_err();
                     }
 
-                    SetActiveWindow(hwnd).ok();
-                    SetFocus(Some(hwnd)).ok();
+                    // Windows may deny activation. A launcher forwarding an open
+                    // request can grant permission with AllowSetForegroundWindow.
+                    let _ = SetForegroundWindow(hwnd);
                 }
-
-                // premium ragebait by windows, this is needed because the window
-                // must have received an input event to be able to set itself to foreground
-                // so let's just simulate user input as that seems to be the most reliable way
-                // some more info: https://gist.github.com/Aetopia/1581b40f00cc0cadc93a0e8ccb65dc8c
-                // bonus: this bug also doesn't manifest if you have vs attached to the process
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_MENU,
-                                dwFlags: KEYBD_EVENT_FLAGS(0),
-                                ..Default::default()
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_MENU,
-                                dwFlags: KEYEVENTF_KEYUP,
-                                ..Default::default()
-                            },
-                        },
-                    },
-                ];
-                unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-
-                // todo(windows)
-                // crate `windows 0.56` reports true as Err
-                unsafe { SetForegroundWindow(hwnd).as_bool() };
             })
             .detach();
     }
@@ -1687,7 +1655,7 @@ impl IDropSource_Impl for WindowsDragSource_Impl {
 }
 
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
+struct WindowsDragDropHandler(Rc<WindowsWindowInner>);
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1848,7 +1816,7 @@ pub(crate) struct ClickState {
 }
 
 impl ClickState {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let double_click_spatial_tolerance_width = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
         let double_click_spatial_tolerance_height = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) };
         let double_click_interval = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
@@ -1865,7 +1833,7 @@ impl ClickState {
     }
 
     /// update self and return the needed click count
-    pub fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
+    pub(crate) fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
         if self.button.get() == button && self.is_double_click(new_position) {
             self.current_count.update(|it| it + 1);
         } else {
@@ -1878,7 +1846,7 @@ impl ClickState {
         self.current_count.get()
     }
 
-    pub fn system_update(&self, wparam: usize) {
+    pub(crate) fn system_update(&self, wparam: usize) {
         match wparam {
             // SPI_SETDOUBLECLKWIDTH
             29 => self

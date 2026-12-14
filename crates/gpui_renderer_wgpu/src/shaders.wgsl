@@ -263,7 +263,7 @@ fn srgba_to_linear(color: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(srgb_to_linear(color.rgb), color.a);
 }
 
-/// Hsla to linear RGBA conversion.
+/// Hsla to sRGBA conversion.
 fn hsla_to_rgba(hsla: Hsla) -> vec4<f32> {
     let h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
     let s = hsla.s;
@@ -428,16 +428,14 @@ fn prepare_background(background: Background) -> PreparedBackground {
     result.color1 = vec4<f32>(0.0);
 
     if (background.tag == 1u) {
-        // `hsla_to_rgba` returns linear sRGB. Converting the endpoints to the
-        // interpolation space once avoids converting at every stop evaluation.
+        // `hsla_to_rgba` returns sRGB, which `ColorSpace::Srgb` mixes as it is.
+        // Converting the endpoints to Oklab once avoids converting at every
+        // stop evaluation.
         result.color0 = hsla_to_rgba(background.colors[0].color);
         result.color1 = hsla_to_rgba(background.colors[1].color);
-        if (background.color_space == 0u) {
-            result.color0 = linear_to_srgba(result.color0);
-            result.color1 = linear_to_srgba(result.color1);
-        } else if (background.color_space == 1u) {
-            result.color0 = linear_srgb_to_oklab(result.color0);
-            result.color1 = linear_srgb_to_oklab(result.color1);
+        if (background.color_space == 1u) {
+            result.color0 = linear_srgb_to_oklab(srgba_to_linear(result.color0));
+            result.color1 = linear_srgb_to_oklab(srgba_to_linear(result.color1));
         }
     } else {
         result.color0 = hsla_to_rgba(background.solid);
@@ -499,9 +497,7 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
             let t = saturate(dot(position - center, gradient.xy) + gradient.z);
             color = mix(prepared.color0, prepared.color1, t);
             if (background.color_space == 1u) {
-                color = oklab_to_linear_srgb(color);
-            } else {
-                color = srgba_to_linear(color);
+                color = linear_to_srgba(oklab_to_linear_srgb(color));
             }
 
             // Dither to reduce banding in gradients (especially dark/alpha).
@@ -2037,7 +2033,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
 
 struct Underline {
     order: u32,
-    pad: u32,
+    wave_thickness: f32,
     bounds: Bounds,
     content_mask: ContentMask,
     color: Hsla,
@@ -2084,8 +2080,8 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     let half_thickness = underline.thickness * 0.5;
 
     let st = (input.position.xy - underline.bounds.origin) / underline.bounds.size.y - vec2<f32>(0.0, 0.5);
-    let frequency = M_PI_F * WAVE_FREQUENCY * underline.thickness / underline.bounds.size.y;
-    let amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
+    let frequency = M_PI_F * WAVE_FREQUENCY * underline.wave_thickness / underline.bounds.size.y;
+    let amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
 
     let sine = sin(st.x * frequency) * amplitude;
     let dSine = cos(st.x * frequency) * amplitude * frequency;
@@ -2114,6 +2110,7 @@ struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) tile_texel_centers: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
     @location(4) @interpolate(flat) sprite_id: u32,
 }
@@ -2130,12 +2127,16 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.color = hsla_to_rgba(sprite.color);
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask.bounds, sprite.transformation);
     out.sprite_id = instance_id;
+    out.tile_texel_centers = tile_texel_centers(sprite.tile);
     return out;
 }
 
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
+    // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
+    let tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    let sample = textureSample(t_sprite, s_sprite, tile_position).r;
     let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
 
     // Alpha clip after using the derivatives.

@@ -6,23 +6,39 @@
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontWeight, GlyphId,
-    LineLayout, Pixels, PlatformTextSystem, RenderGlyphParams, SharedString, TextRun, TextSystem,
-    WindowTextSystem, font, px,
+    FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
+    FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
+    RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, font, px,
 };
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    mem,
+    sync::{Arc, Mutex},
+};
 
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
+/// A weight axis from 100 to 900 and no named instances; covers "m" and "l".
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const WEIGHT_AXIS_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWeightAxis.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf");
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
 /// Covers "A" and "m" but not "b", with ascent 800 and descent 200 at 1000 units per em.
 const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
-/// Both faces cover "m"; only Bold covers "x".
+/// Covers "A" with a COLRv1 color glyph that also has a plain outline.
+const COLOR_V1_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColorV1.ttf");
+/// Both faces cover "m" and "y", with a different glyph ID for "y"; only Bold covers "x".
 const FALLBACK_REGULAR: &[u8] =
     include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
 const FALLBACK_BOLD: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Bold.ttf");
+/// Maps printable ASCII and the Private Use Area to one glyph with only a format 13 `cmap`
+/// subtable. See `crates/gpui/test_fonts/make_test_format_13_font.py`.
+const FORMAT_13_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFormat13.ttf");
+/// Has a glyph for "x" but none for "m", and 1024 units per em. See
+/// `crates/gpui/test_fonts/make_test_without_m_font.py`.
+const WITHOUT_M_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf");
 
 /// Whether a text system applies an OpenType feature when the font doesn't mention it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +128,60 @@ fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
     Ok(())
 }
 
+/// A variable font is drawn at a weight between its named instances.
+///
+/// CoreText and DirectWrite provide only a variable font's named instances, so this holds only for
+/// cosmic-text, used on Linux and the web, until #419 and #420.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn variable_font_draws_weights_between_its_named_instances() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(VARIABLE_FONT)])?;
+
+    let widths = [FontWeight::NORMAL, FontWeight(550.), FontWeight::BOLD]
+        .into_iter()
+        .map(|weight| {
+            let font_id = text_system.font_id(&Font {
+                weight,
+                ..font("GpuiTestVariable")
+            })?;
+            ink_width(&*text_system, font_id, 'l')
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        widths.is_sorted_by(|a, b| a < b),
+        "stems at 400, 550 and 700 should widen, got {widths:?}"
+    );
+    Ok(())
+}
+
+/// A variable font without named instances is drawn at the requested weight.
+///
+/// CoreText and DirectWrite provide only a variable font's named instances, so this holds only for
+/// cosmic-text, used on Linux and the web, until #419 and #420.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn variable_font_without_named_instances_draws_the_requested_weight() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(WEIGHT_AXIS_FONT)])?;
+
+    let widths = [FontWeight::THIN, FontWeight::NORMAL, FontWeight::BLACK]
+        .into_iter()
+        .map(|weight| {
+            let font_id = text_system.font_id(&Font {
+                weight,
+                ..font("GpuiTestWeightAxis")
+            })?;
+            ink_width(&*text_system, font_id, 'l')
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        widths.is_sorted_by(|a, b| a < b),
+        "stems at 100, 400 and 900 should widen, got {widths:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn combining_marks_are_positioned_over_their_base() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
@@ -173,6 +243,60 @@ fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
             assert!(
                 layout.runs.iter().any(|run| !run.glyphs.is_empty()),
                 "{text:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// A paragraph's base direction is that of its first strong character (UAX #9, rules P2 and P3).
+/// In a right-to-left paragraph the first word is drawn rightmost, so left-to-right words that
+/// follow it end up on its left, still reading left to right. Each case lists characters in the
+/// order they're drawn from right to left.
+#[test]
+fn layout_line_orders_words_by_the_paragraph_direction() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+
+    let mut cases: Vec<(&str, &[char])> = vec![
+        // Right-to-left paragraphs.
+        ("\u{0633}\u{0645} ab", &['\u{0633}', '\u{0645}', 'b', 'a']),
+        // Left-to-right paragraphs.
+        ("ab \u{0633}\u{0645}", &['\u{0633}', '\u{0645}', 'b', 'a']),
+        ("12 ab \u{0633}", &['\u{0633}', 'b', 'a', '2', '1']),
+    ];
+    // Digits and spaces are weak or neutral, so the first strong character is the Arabic one.
+    // cosmic-text 0.19 drops digits at the start of a right-to-left line, so this case doesn't
+    // run on Linux.
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        cases.push(("12 \u{0633} ab", &['2', '1', '\u{0633}', 'b', 'a']));
+    }
+    for (text, right_to_left) in cases {
+        let layout = layout_text(&*text_system, text)?;
+        let x = |character: char| {
+            let index = text.find(character).expect("character is in the text");
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .find(|glyph| glyph.index == index)
+                .map(|glyph| glyph.position.x)
+                .with_context(|| format!("no glyph for {character:?} in {text:?}"))
+        };
+        let positions = right_to_left
+            .iter()
+            .map(|&character| x(character))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(
+            positions.is_sorted_by(|right, left| right > left),
+            "{text:?} should draw {right_to_left:?} from right to left, got x = {positions:?}"
+        );
+        for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+            assert!(
+                glyph.position.x >= Pixels::ZERO && glyph.position.x < layout.width,
+                "{text:?}: glyph at x = {:?} is outside the line's width {:?}",
+                glyph.position.x,
+                layout.width
             );
         }
     }
@@ -248,6 +372,354 @@ fn layout_line_with_font_run_straddling_a_separator() -> Result<()> {
 
     assert_eq!(layout.len, text.len());
     assert!(layout.width > Pixels::ZERO);
+    Ok(())
+}
+
+/// Line and paragraph separators draw nothing and take no space in a shaped line: every other
+/// glyph sits where it would without them, and the cursor steps over each separator with zero
+/// width.
+#[test]
+fn separators_take_no_space_in_shaped_lines() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    platform_text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(LILEX_BOLD)])?;
+    let window_text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system)));
+    let regular = font("Lilex");
+    let bold = Font {
+        weight: FontWeight::BOLD,
+        ..regular.clone()
+    };
+
+    for separator in ['\u{2028}', '\u{2029}'] {
+        let without_separators = |text: &str| -> String {
+            text.chars()
+                .filter(|character| *character != separator)
+                .collect()
+        };
+        for text in [
+            ["a", "b", "c", "d", "e", "f"].join(&separator.to_string()),
+            format!("{separator}ab{separator}{separator}cd{separator}"),
+            format!("{separator}{separator}{separator}{separator}{separator}"),
+            format!("é{separator}𐐀{separator}z"),
+        ] {
+            let first_len = text.chars().next().map_or(0, char::len_utf8);
+            for runs in [
+                vec![TextRun {
+                    len: text.len(),
+                    font: regular.clone(),
+                    ..Default::default()
+                }],
+                vec![
+                    TextRun {
+                        len: first_len,
+                        font: regular.clone(),
+                        ..Default::default()
+                    },
+                    TextRun {
+                        len: text.len() - first_len,
+                        font: bold.clone(),
+                        ..Default::default()
+                    },
+                ],
+            ] {
+                let context = format!("{text:?} in {} runs", runs.len());
+                let shaped =
+                    window_text_system.shape_line(text.clone().into(), px(14.), &runs, None);
+
+                let mut offset = 0;
+                let reference_runs: Vec<_> = runs
+                    .iter()
+                    .map(|run| {
+                        let end = offset + run.len;
+                        let len = without_separators(&text[offset..end]).len();
+                        offset = end;
+                        TextRun { len, ..run.clone() }
+                    })
+                    .collect();
+                let reference = window_text_system.shape_line(
+                    without_separators(&text).into(),
+                    px(14.),
+                    &reference_runs,
+                    None,
+                );
+                assert!(
+                    (shaped.width - reference.width).abs() < px(0.001),
+                    "{context}: width {:?}, without separators {:?}",
+                    shaped.width,
+                    reference.width
+                );
+
+                let visible_glyphs: Vec<_> = shaped
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph)))
+                    .filter(|(_, glyph)| !text[glyph.index..].starts_with(separator))
+                    .collect();
+                let reference_glyphs: Vec<_> = reference
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph)))
+                    .collect();
+                assert_eq!(visible_glyphs.len(), reference_glyphs.len(), "{context}");
+                for ((font_id, glyph), (reference_font_id, reference_glyph)) in
+                    visible_glyphs.into_iter().zip(reference_glyphs)
+                {
+                    assert_eq!(font_id, reference_font_id, "{context}");
+                    assert_eq!(glyph.id, reference_glyph.id, "{context}");
+                    let offset = glyph.position - reference_glyph.position;
+                    assert!(
+                        offset.x.abs() < px(0.001) && offset.y.abs() < px(0.001),
+                        "{context}: glyph at {:?}, without separators at {:?}",
+                        glyph.position,
+                        reference_glyph.position
+                    );
+                    assert_eq!(
+                        without_separators(&text[..glyph.index]).len(),
+                        reference_glyph.index,
+                        "{context}"
+                    );
+                }
+
+                let mut cursor = shaped.cursor();
+                for (index, character) in text.char_indices() {
+                    let piece = cursor.take_until(index + character.len_utf8());
+                    assert_eq!(piece.text.as_ref(), character.to_string(), "{context}");
+                    assert_eq!(piece.len(), character.len_utf8(), "{context}");
+                    if character == separator {
+                        assert_eq!(piece.width, px(0.), "{context}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// cosmic-text shapes neighboring spans whose family, stretch, style, weight and features match
+/// as one, whatever their other attributes, so ligatures form across runs on Linux.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn ligatures_break_between_font_runs() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
+    let lilex = text_system.font_id(&font("Lilex"))?;
+    let glyphs = |text: &str, runs: &[(FontId, usize)]| -> Vec<GlyphId> {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|&(font_id, len)| FontRun { font_id, len })
+            .collect();
+        glyph_ids(&text_system.layout_line(text, px(16.), &runs))
+    };
+
+    let greater_than = glyphs(">", &[(lilex, 1)]);
+    let [greater_than] = greater_than[..] else {
+        anyhow::bail!("> shaped to {greater_than:?}");
+    };
+    assert_ne!(
+        glyphs(">>>", &[(lilex, 3)]),
+        [greater_than; 3],
+        ">>> in one run"
+    );
+    assert_eq!(
+        glyphs(">>>", &[(lilex, 1), (lilex, 1), (lilex, 1)]),
+        [greater_than; 3]
+    );
+    let ligature = glyphs(">>", &[(lilex, 2)]);
+    assert_ne!(ligature, [greater_than; 2], ">> in one run");
+    assert_eq!(
+        glyphs(">>>", &[(lilex, 2), (lilex, 1)]),
+        [&ligature[..], &[greater_than]].concat()
+    );
+    assert_eq!(
+        glyphs(">>>", &[(lilex, 1), (lilex, 2)]),
+        [&[greater_than], &ligature[..]].concat()
+    );
+
+    for fallbacks in [Vec::new(), vec!["IBM Plex Sans".into()]] {
+        let same_font = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(fallbacks)),
+            ..font("Lilex")
+        })?;
+        assert_ne!(lilex, same_font);
+        assert_eq!(
+            glyphs(">>>", &[(lilex, 1), (same_font, 1), (lilex, 1)]),
+            [greater_than; 3],
+            "runs of distinct font ids for the same font"
+        );
+    }
+
+    let ibm_plex = text_system.font_id(&font("IBM Plex Sans"))?;
+    assert_eq!(
+        glyphs(">>", &[(lilex, 1), (ibm_plex, 0), (lilex, 1)]),
+        [greater_than; 2],
+        "an empty run between two runs of one font"
+    );
+    Ok(())
+}
+
+/// cosmic-text shapes neighboring spans whose family, stretch, style, weight and features match
+/// as one, whatever their other attributes, so ligatures form across runs on Linux.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn ligatures_break_between_font_runs_falling_back_to_one_font() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(VARIABLE_FONT),
+        Cow::Borrowed(COLOR_FONT),
+    ])?;
+    let lilex = text_system.font_id(&font("Lilex"))?;
+    let lilex_glyphs = |text: &str| {
+        glyph_ids(&text_system.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                font_id: lilex,
+                len: text.len(),
+            }],
+        ))
+    };
+    let greater_than = lilex_glyphs(">");
+    let ligature = lilex_glyphs(">>");
+    assert_ne!(ligature, [&greater_than[..], &greater_than[..]].concat());
+
+    let [variable, color] = ["GpuiTestVariable", "GpuiTestColor"].map(|family| {
+        text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+            ..font(family)
+        })
+    });
+    let (variable, color) = (variable?, color?);
+    let glyphs = |runs: &[(FontId, usize)]| -> Vec<GlyphId> {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|&(font_id, len)| FontRun { font_id, len })
+            .collect();
+        glyph_ids(&text_system.layout_line(">>", px(16.), &runs))
+    };
+    assert_eq!(
+        glyphs(&[(variable, 2)]),
+        ligature,
+        "one run falling back to Lilex"
+    );
+    assert_eq!(
+        glyphs(&[(variable, 1), (color, 1)]),
+        [&greater_than[..], &greater_than[..]].concat(),
+        "runs of different fonts both falling back to Lilex"
+    );
+    Ok(())
+}
+
+/// A byte order mark shapes no glyph and takes no space: the glyphs around it sit where they would
+/// without it, each at its own character's index.
+///
+/// U+FEFF is a default-ignorable code point. CoreText and DirectWrite leave it out of the shaped
+/// glyphs. HarfBuzz, and so cosmic-text on Linux, hides it instead: it shapes it as the font's
+/// space glyph with a zero advance, and only removes it with
+/// `BufferFlags::REMOVE_DEFAULT_IGNORABLES`, which cosmic-text neither sets nor exposes. That glyph
+/// draws nothing and takes no space, but it sits at the same x as the glyph after it, so
+/// `LineLayout::closest_index_for_x` at that x returns the mark's index on Linux and the following
+/// character's index elsewhere: a click between "a" and "b" in "a\u{feff}b" puts the caret before
+/// the mark on Linux and after it on macOS and Windows. Until cosmic-text can remove the glyph, only
+/// CoreText and DirectWrite are checked for shaping no glyph at the mark.
+#[test]
+fn byte_order_marks_shape_no_glyphs() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+    let letters = ['a', 'b'].map(|letter| text_system.glyph_for_char(font_id, letter));
+    let [Some(a), Some(b)] = letters else {
+        anyhow::bail!("IBM Plex Sans has no glyphs for a and b: {letters:?}");
+    };
+    let shape = |text: &str, run_lengths: &[usize]| {
+        let runs: Vec<_> = run_lengths
+            .iter()
+            .map(|&len| FontRun { len, font_id })
+            .collect();
+        text_system.layout_line(text, px(14.), &runs)
+    };
+    let ab = shape("ab", &[2]);
+    let ab_positions: Vec<Pixels> = ab
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.position.x))
+        .collect();
+    let close = |left: Pixels, right: Pixels| (left - right).abs() < px(0.01);
+
+    for (text, run_lengths, expected_letters) in [
+        ("\u{feff}", &[3][..], Vec::new()),
+        ("a\u{feff}b", &[5], vec![(a, 0), (b, 4)]),
+        ("\u{feff}ab", &[3, 2], vec![(a, 3), (b, 4)]),
+    ] {
+        let layout = shape(text, run_lengths);
+        let context = format!("{text:?} in runs of {run_lengths:?}");
+        assert_eq!(layout.len, text.len(), "{context}");
+        let (marks, letters): (Vec<_>, Vec<_>) = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .partition(|glyph| text[glyph.index..].starts_with('\u{feff}'));
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert!(marks.is_empty(), "{context}: glyphs at the mark: {marks:?}");
+        }
+        assert_eq!(
+            letters
+                .iter()
+                .map(|glyph| (glyph.id, glyph.index))
+                .collect::<Vec<_>>(),
+            expected_letters,
+            "{context}"
+        );
+        let expected_width = if expected_letters.is_empty() {
+            Pixels::ZERO
+        } else {
+            ab.width
+        };
+        assert!(
+            close(layout.width, expected_width),
+            "{context}: width {:?}, expected {expected_width:?}",
+            layout.width
+        );
+        if !expected_letters.is_empty() {
+            let positions: Vec<Pixels> = letters.iter().map(|glyph| glyph.position.x).collect();
+            assert!(
+                positions.len() == ab_positions.len()
+                    && positions
+                        .iter()
+                        .zip(&ab_positions)
+                        .all(|(&x, &ab_x)| close(x, ab_x)),
+                "{context}: glyphs at {positions:?}, \"ab\" at {ab_positions:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn glyph_indices_stay_within_text_across_font_runs() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
+    let ibm_plex = text_system.font_id(&font("IBM Plex Sans"))?;
+    let lilex = text_system.font_id(&font("Lilex"))?;
+    for (text, runs) in [
+        ("hello", vec![(ibm_plex, 5)]),
+        ("hello world", vec![(ibm_plex, 5), (ibm_plex, 6)]),
+        ("hello world", vec![(ibm_plex, 5), (lilex, 6)]),
+        ("abc", vec![(ibm_plex, 1), (ibm_plex, 1), (ibm_plex, 1)]),
+        ("", Vec::new()),
+    ] {
+        let runs: Vec<_> = runs
+            .into_iter()
+            .map(|(font_id, len)| FontRun { font_id, len })
+            .collect();
+        let layout = text_system.layout_line(text, px(16.), &runs);
+        assert_eq!(layout.len, text.len(), "{text:?} in {runs:?}");
+        let indices: Vec<_> = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .collect();
+        let expected: Vec<_> = text.char_indices().map(|(index, _)| index).collect();
+        assert_eq!(indices, expected, "{text:?} in {runs:?}");
+    }
     Ok(())
 }
 
@@ -462,7 +934,7 @@ fn opentype_features_apply_by_default_or_on_request() -> Result<()> {
         let applies = |value: Option<u32>| -> Result<bool> {
             let font_id = match value {
                 Some(value) => text_system.font_id(&Font {
-                    features: FontFeatures(Arc::new(vec![(tag.to_string(), value)])),
+                    features: FontFeatures::new([(tag.parse()?, value)]),
                     ..font(family)
                 })?,
                 None => plain_font_id,
@@ -512,6 +984,73 @@ fn fallback_fonts_shape_characters_the_font_lacks() -> Result<()> {
     assert_eq!(
         shaped_glyph_at(&*text_system, &layout, 1),
         expected_glyph(&*text_system, lilex_id, 'b')
+    );
+    Ok(())
+}
+
+#[test]
+fn fallback_fonts_with_a_format_13_cmap_shape_characters_the_font_lacks() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(FORMAT_13_FONT),
+    ])?;
+    let font_id = text_system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "GpuiTestFormat13".into(),
+            "Lilex".into(),
+        ])),
+        ..font("GpuiTestColor")
+    })?;
+    let format_13_id = text_system.font_id(&font("GpuiTestFormat13"))?;
+
+    let layout = text_system.layout_line("Ab", px(16.), &[FontRun { font_id, len: 2 }]);
+
+    assert_eq!(
+        shaped_glyph_at(&*text_system, &layout, 0),
+        expected_glyph(&*text_system, font_id, 'A')
+    );
+    assert_eq!(
+        shaped_glyph_at(&*text_system, &layout, 1),
+        expected_glyph(&*text_system, format_13_id, 'b'),
+        "the first fallback font covers the character"
+    );
+    Ok(())
+}
+
+/// Script and emoji fonts often lack Latin glyphs, which a primary font needs on some
+/// platforms. They still shape the characters they cover as fallback fonts.
+#[test]
+fn fallback_fonts_without_an_m_shape_characters_the_font_lacks() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(WITHOUT_M_FONT),
+    ])?;
+    let font_id = text_system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "GpuiTestWithoutM".into(),
+            "Lilex".into(),
+        ])),
+        ..font("GpuiTestColor")
+    })?;
+
+    let layout = text_system.layout_line("Ax", px(16.), &[FontRun { font_id, len: 2 }]);
+
+    let Some(FaceGlyph {
+        glyph_id,
+        units_per_em,
+        ..
+    }) = shaped_glyph_at(&*text_system, &layout, 1)
+    else {
+        panic!("no glyph shaped for x");
+    };
+    assert_eq!(
+        (glyph_id, units_per_em),
+        (GlyphId(2), 1024),
+        "the first fallback font covers the character"
     );
     Ok(())
 }
@@ -570,6 +1109,91 @@ fn fallback_fonts_shape_characters_only_a_heavier_face_covers() -> Result<()> {
         shaped_glyph_at(&*text_system, &layout, 1),
         expected_glyph(&*text_system, fallback_bold_id, 'x'),
         "a regular font falls back to the only face of its fallback family that covers the character"
+    );
+    Ok(())
+}
+
+/// A font that lacks the requested weight falls back to the face of that weight.
+///
+/// CoreText picks fallback faces for the weight of the face that was matched instead, so this
+/// isn't checked on macOS until #418.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn fallback_fonts_follow_a_weight_the_font_lacks() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(FALLBACK_REGULAR),
+        Cow::Borrowed(FALLBACK_BOLD),
+    ])?;
+
+    for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
+        let font_id = text_system.font_id(&Font {
+            weight,
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()])),
+            ..font("GpuiTestColor")
+        })?;
+        let fallback_id = text_system.font_id(&Font {
+            weight,
+            ..font("GpuiTestFallback")
+        })?;
+
+        let layout = text_system.layout_line("Ay", px(16.), &[FontRun { font_id, len: 2 }]);
+
+        assert_eq!(
+            shaped_glyph_at(&*text_system, &layout, 1),
+            expected_glyph(&*text_system, fallback_id, 'y'),
+            "a font with only a regular face falls back to the face of the requested weight {weight:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A variable fallback font is drawn at the requested weight when the font lacks it.
+///
+/// CoreText and DirectWrite provide only a variable font's named instances, so this holds only for
+/// cosmic-text, used on Linux and the web, until #419 and #420.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn variable_fallback_fonts_draw_a_weight_the_font_lacks() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(WEIGHT_AXIS_FONT),
+    ])?;
+
+    let widths = [FontWeight::THIN, FontWeight::NORMAL, FontWeight::BLACK]
+        .into_iter()
+        .map(|weight| {
+            let font_id = text_system.font_id(&Font {
+                weight,
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestWeightAxis".into()])),
+                ..font("GpuiTestColor")
+            })?;
+            let layout = text_system.layout_line("Al", px(16.), &[FontRun { font_id, len: 2 }]);
+            let (fallback_id, glyph_id) = layout
+                .runs
+                .iter()
+                .find_map(|run| {
+                    let glyph = run.glyphs.iter().find(|glyph| glyph.index == 1)?;
+                    Some((run.font_id, glyph.id))
+                })
+                .context("no glyph for 'l'")?;
+            assert_eq!(
+                Some(FaceGlyph::new(&*text_system, fallback_id, glyph_id)),
+                expected_glyph(
+                    &*text_system,
+                    text_system.font_id(&font("GpuiTestWeightAxis"))?,
+                    'l'
+                ),
+                "'l' falls back to GpuiTestWeightAxis at {weight:?}"
+            );
+            glyph_ink_width(&*text_system, fallback_id, glyph_id)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        widths.is_sorted_by(|a, b| a < b),
+        "fallback stems at 100, 400 and 900 should widen, got {widths:?}"
     );
     Ok(())
 }
@@ -654,6 +1278,252 @@ fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn features_and_fallbacks_select_their_own_font_id() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
+    let plain = font("Lilex");
+    let configured = Font {
+        features: FontFeatures::disable_ligatures(),
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["IBM Plex Sans".into()])),
+        ..plain.clone()
+    };
+    let plain_id = text_system.font_id(&plain)?;
+    let configured_id = text_system.font_id(&configured)?;
+
+    assert_ne!(plain_id, configured_id);
+    assert_eq!(text_system.font_id(&configured)?, configured_id);
+    assert_eq!(text_system.font_id(&plain)?, plain_id);
+    assert_eq!(
+        expected_glyph(&*text_system, configured_id, 'm'),
+        expected_glyph(&*text_system, plain_id, 'm')
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_weights_and_styles_select_the_face_the_family_has() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    let regular = font("IBM Plex Sans");
+    let regular_id = text_system.font_id(&regular)?;
+    for (weight, style) in [
+        (FontWeight::MEDIUM, FontStyle::Normal),
+        (FontWeight::BOLD, FontStyle::Italic),
+        (FontWeight::NORMAL, FontStyle::Oblique),
+    ] {
+        let font_id = text_system.font_id(&Font {
+            weight,
+            style,
+            ..regular.clone()
+        })?;
+        assert_eq!(
+            expected_glyph(&*text_system, font_id, 'm'),
+            expected_glyph(&*text_system, regular_id, 'm'),
+            "{weight:?} {style:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn all_font_names_lists_added_families() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    let families = ["GpuiTestFeatures", "GpuiTestFallback"];
+    let font_names = text_system.all_font_names();
+    for family in families {
+        assert!(
+            !font_names.iter().any(|name| name == family),
+            "{family} is listed before it is added"
+        );
+    }
+
+    text_system.add_fonts(vec![
+        Cow::Borrowed(FEATURES_FONT),
+        Cow::Borrowed(FALLBACK_REGULAR),
+        Cow::Borrowed(FALLBACK_BOLD),
+    ])?;
+    let font_names = text_system.all_font_names();
+    for family in families {
+        let count = font_names.iter().filter(|name| *name == family).count();
+        assert_eq!(count, 1, "{family} is listed {count} times");
+    }
+    Ok(())
+}
+
+#[test]
+fn adding_fonts_resolves_families_that_failed_to_resolve_before() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    let text_system = TextSystem::new(platform_text_system.clone());
+    let missing = font("GpuiTestFeatures");
+    let fallback_id = text_system.resolve_font(&missing);
+    assert_eq!(text_system.resolve_font(&missing), fallback_id);
+
+    text_system.add_fonts(vec![Cow::Borrowed(FEATURES_FONT)])?;
+    let added_id = platform_text_system.font_id(&missing)?;
+    assert_ne!(added_id, fallback_id);
+    assert_eq!(text_system.resolve_font(&missing), added_id);
+    Ok(())
+}
+
+#[test]
+fn color_glyphs_are_shaped_as_emoji() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(COLOR_FONT)])?;
+    let font_size = px(16.);
+    let shaped = |family| -> Result<Vec<(Option<GlyphId>, GlyphId, bool)>> {
+        let font_id = text_system.font_id(&font(family))?;
+        let layout = text_system.layout_line("Am", font_size, &[FontRun { font_id, len: 2 }]);
+        Ok(layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .zip("Am".chars())
+            .map(|(glyph, character)| {
+                (
+                    text_system.glyph_for_char(font_id, character),
+                    glyph.id,
+                    glyph.is_emoji,
+                )
+            })
+            .collect())
+    };
+    for (expected_id, glyph_id, is_emoji) in shaped("Lilex")? {
+        assert_eq!(Some(glyph_id), expected_id);
+        assert!(!is_emoji, "Lilex has no color glyphs");
+    }
+    let color_glyphs = shaped("GpuiTestColor")?;
+    assert_eq!(color_glyphs.len(), 2);
+    for ((expected_id, glyph_id, is_emoji), (character, has_color_layers)) in
+        color_glyphs.into_iter().zip([('A', true), ('m', false)])
+    {
+        assert_eq!(Some(glyph_id), expected_id);
+        assert_eq!(
+            is_emoji, has_color_layers,
+            "only glyphs with color layers are emoji, but {character:?} has is_emoji {is_emoji}"
+        );
+    }
+
+    let color_id = text_system.font_id(&font("GpuiTestColor"))?;
+    let raster_bounds = |character| -> Result<_> {
+        let glyph_id = text_system
+            .glyph_for_char(color_id, character)
+            .with_context(|| format!("no glyph for {character:?}"))?;
+        text_system.glyph_raster_bounds(&RenderGlyphParams {
+            font_id: color_id,
+            glyph_id,
+            font_size,
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        })
+    };
+    assert!(!raster_bounds('A')?.is_empty(), "'A' has a color glyph");
+    Ok(())
+}
+
+/// How a text system draws a color glyph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorGlyphDrawing {
+    /// As emoji: a color image with 4 bytes per pixel.
+    Emoji,
+    /// As text in the text color: a coverage mask with 1 byte per pixel.
+    Text,
+}
+
+#[test]
+fn colr_v1_glyphs_are_drawn() -> Result<()> {
+    // DirectWrite is asked only for COLRv0 layers, and swash draws only those, so both
+    // draw a COLRv1 glyph as text from its outline. CoreText's color glyph check counts
+    // COLRv1 paints, so it draws the glyph as emoji.
+    let expected = cfg_select! {
+        target_os = "macos" => ColorGlyphDrawing::Emoji,
+        _ => ColorGlyphDrawing::Text,
+    };
+
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_V1_FONT)])?;
+    let font_id = text_system.font_id(&font("GpuiTestColorV1"))?;
+    let font_size = px(24.);
+    let layout = text_system.layout_line("A", font_size, &[FontRun { font_id, len: 1 }]);
+    let glyphs = layout
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .collect::<Vec<_>>();
+    let [glyph] = glyphs[..] else {
+        anyhow::bail!("expected one glyph for \"A\", got {glyphs:?}");
+    };
+    let drawing = if glyph.is_emoji {
+        ColorGlyphDrawing::Emoji
+    } else {
+        ColorGlyphDrawing::Text
+    };
+    assert_eq!(drawing, expected);
+
+    let params = RenderGlyphParams {
+        font_id,
+        glyph_id: glyph.id,
+        font_size,
+        subpixel_variant: Default::default(),
+        scale_factor: 1.,
+        is_emoji: glyph.is_emoji,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    let bounds = text_system.glyph_raster_bounds(&params)?;
+    let (size, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+    let bytes_per_pixel = match drawing {
+        ColorGlyphDrawing::Emoji => 4,
+        ColorGlyphDrawing::Text => 1,
+    };
+    assert_eq!(
+        pixels.len(),
+        size.width.0 as usize * size.height.0 as usize * bytes_per_pixel
+    );
+    assert!(pixels.iter().any(|&byte| byte > 0), "the glyph is drawn");
+    Ok(())
+}
+
+/// `Window::paint_emoji` sends any glyph to the polychrome atlas, which holds 4 bytes per
+/// pixel, so a glyph without color data is drawn from its outline in black.
+#[test]
+fn plain_glyphs_rasterized_as_emoji_are_drawn_black() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let font_id = text_system.font_id(&font("Lilex"))?;
+    let params = RenderGlyphParams {
+        font_id,
+        glyph_id: text_system
+            .glyph_for_char(font_id, 'A')
+            .context("no glyph for 'A'")?,
+        font_size: px(24.),
+        subpixel_variant: Default::default(),
+        scale_factor: 1.,
+        is_emoji: true,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    let bounds = text_system.glyph_raster_bounds(&params)?;
+    let (size, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+    assert_eq!(
+        pixels.len(),
+        size.width.0 as usize * size.height.0 as usize * 4
+    );
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .all(|pixel| matches!(pixel, [0, 0, 0, _])),
+        "every pixel is black"
+    );
+    assert!(
+        pixels.chunks_exact(4).any(|pixel| pixel[3] > 0),
+        "the glyph is drawn"
+    );
+    Ok(())
+}
+
 /// A glyph and the face it was drawn from.
 ///
 /// Text systems may give one face several `FontId`s, so faces are told apart by their metrics.
@@ -680,6 +1550,74 @@ impl FaceGlyph {
             descent,
         }
     }
+}
+
+/// Shaping a line again after adding fonts lays it out afresh instead of returning the layout
+/// cached before, because the added fonts can change which font a run resolves to.
+#[test]
+fn adding_fonts_invalidates_cached_line_layouts() -> Result<()> {
+    let text_system = Arc::new(TextSystem::new(text_system_with_ibm_plex()?));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "cached text".into();
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("IBM Plex Sans"),
+        ..Default::default()
+    }];
+
+    let first_layout = window_text_system.shape_line(text.clone(), px(14.), &runs, None);
+    let cached_layout = window_text_system.shape_line(text.clone(), px(14.), &runs, None);
+    assert!(std::ptr::eq::<LineLayout>(
+        &**first_layout,
+        &**cached_layout
+    ));
+
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+
+    let refreshed_layout = window_text_system.shape_line(text, px(14.), &runs, None);
+    assert!(!std::ptr::eq::<LineLayout>(
+        &**first_layout,
+        &**refreshed_layout
+    ));
+    Ok(())
+}
+
+/// A grapheme no font covers is reported whole to the missing-glyph sink, with the spacing class
+/// of the font its run asked for, and nothing is reported once the sink is removed.
+#[test]
+fn graphemes_no_font_covers_are_reported() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+    let sink = Arc::new(CollectedMissingGlyphs::default());
+    text_system.set_missing_glyph_sink(Some(sink.clone()));
+    let uncovered = UNCOVERED_GRAPHEME;
+    let text = format!("a{uncovered}b");
+    for (family, font_class) in [
+        ("IBM Plex Sans", FallbackFontClass::Proportional),
+        ("Lilex", FallbackFontClass::Monospace),
+    ] {
+        let font_id = text_system.font_id(&font(family))?;
+        let runs = [FontRun {
+            font_id,
+            len: text.len(),
+        }];
+        text_system.layout_line(&text, px(16.), &runs);
+        assert_eq!(
+            sink.take(),
+            [MissingGlyph::new(uncovered.into(), font_class)],
+            "{family}"
+        );
+    }
+
+    text_system.set_missing_glyph_sink(None);
+    let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+    let runs = [FontRun {
+        font_id,
+        len: text.len(),
+    }];
+    text_system.layout_line(&text, px(16.), &runs);
+    assert_eq!(sink.take(), []);
+    Ok(())
 }
 
 /// The glyph shaped for the character at `index`.
@@ -788,6 +1726,16 @@ fn text_system_with_ibm_plex() -> Result<Arc<dyn PlatformTextSystem>> {
     Ok(text_system)
 }
 
+/// The ids of every glyph in `layout`, in order.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn glyph_ids(layout: &LineLayout) -> Vec<GlyphId> {
+    layout
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.id))
+        .collect()
+}
+
 /// Lays `text` out in a single IBM Plex Sans run at 14px.
 fn layout_text(text_system: &dyn PlatformTextSystem, text: &str) -> Result<LineLayout> {
     let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
@@ -807,6 +1755,15 @@ fn ink_width(
     let glyph_id = text_system
         .glyph_for_char(font_id, character)
         .with_context(|| format!("no glyph for {character:?}"))?;
+    glyph_ink_width(text_system, font_id, glyph_id)
+}
+
+/// The width of the ink `glyph_id` draws at 64px.
+fn glyph_ink_width(
+    text_system: &dyn PlatformTextSystem,
+    font_id: FontId,
+    glyph_id: GlyphId,
+) -> Result<i32> {
     let bounds = text_system.glyph_raster_bounds(&RenderGlyphParams {
         font_id,
         glyph_id,
@@ -818,4 +1775,27 @@ fn ink_width(
         dilation: 0,
     })?;
     Ok(bounds.size.width.0)
+}
+
+/// A grapheme no font has a glyph for: a noncharacter, which fonts don't map, followed by a
+/// combining mark that most fonts do map.
+const UNCOVERED_GRAPHEME: &str = "\u{10FFFF}\u{0301}";
+
+/// Missing glyphs reported to the sink since the last [`CollectedMissingGlyphs::take`].
+#[derive(Default)]
+struct CollectedMissingGlyphs(Mutex<Vec<MissingGlyph>>);
+
+impl CollectedMissingGlyphs {
+    fn take(&self) -> Vec<MissingGlyph> {
+        mem::take(&mut *self.0.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+}
+
+impl MissingGlyphSink for CollectedMissingGlyphs {
+    fn report(&self, missing_glyphs: Vec<MissingGlyph>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend(missing_glyphs);
+    }
 }

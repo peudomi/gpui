@@ -13,9 +13,6 @@ mod pen;
 mod quick_look;
 mod system_notifications;
 
-#[cfg(feature = "screen-capture")]
-mod screen_capture;
-
 use gpui_platform_apple::metal_renderer as renderer;
 
 /// The CoreText text system, for code that needs one without a [`MacPlatform`], which can only
@@ -26,7 +23,7 @@ pub use gpui_platform_apple::AppleTextSystem;
 pub mod metal_renderer {
     pub use gpui_platform_apple::metal_renderer::SurfaceBounds;
 
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     pub use gpui_platform_apple::metal_renderer::MetalHeadlessRenderer;
 }
 
@@ -84,8 +81,8 @@ impl NSStringExt for *mut AnyObject {
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 struct NSRange {
-    pub location: NSUInteger,
-    pub length: NSUInteger,
+    location: NSUInteger,
+    length: NSUInteger,
 }
 
 impl NSRange {

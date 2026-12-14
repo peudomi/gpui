@@ -321,7 +321,7 @@ pub(crate) struct IosWindowState {
 
 impl IosWindow {
     #[allow(deprecated)] // Window construction can precede scene connection.
-    pub fn new(
+    pub(super) fn new(
         _handle: AnyWindowHandle,
         params: WindowParams,
         platform: &Rc<IosPlatformState>,
@@ -598,12 +598,12 @@ impl IosWindowState {
     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
     /// Pencil touches go to the pen input first and reach the touch API only
     /// when no element claims their stroke.
-    pub fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) {
+    fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) {
         if touch.r#type() == UITouchType::Pencil && self.pen.handle_touch(self, touch, event) {
             return;
         }
-        // GPUI timestamps delivery itself. Replaying UIKit's historical coalesced
-        // samples here would make them appear simultaneous and distort fling velocity.
+        // Only the newest sample is delivered; UIKit's coalesced samples are
+        // not replayed.
         let id = touch_id(touch);
         self.handle_touch_sample(touch, id);
     }
@@ -618,6 +618,7 @@ impl IosWindowState {
             position,
             predicted_position: None,
             force: touch_force(touch),
+            timestamp: touch_sampled_at(touch),
         };
         self.handle_keyboard_dismiss_touch(&event);
         self.input_callback
@@ -802,11 +803,11 @@ impl IosWindowState {
         self.notify_insets_changed();
     }
 
-    pub fn show_keyboard(&self) {
+    fn show_keyboard(&self) {
         self.text_input_view.set_keyboard_visible(true);
     }
 
-    pub fn hide_keyboard(&self) {
+    fn hide_keyboard(&self) {
         self.text_input_view.set_keyboard_visible(false);
     }
 
@@ -818,7 +819,7 @@ impl IosWindowState {
     }
 
     /// Notify the window when its UIKit scene becomes active or inactive.
-    pub fn notify_active_status_change(&self, is_active: bool) {
+    pub(super) fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
 
         self.active_status_callback
@@ -832,7 +833,7 @@ impl IosWindowState {
         }
     }
 
-    pub fn handle_layout_change(&self) {
+    fn handle_layout_change(&self) {
         let view_bounds = self.view.bounds();
         let display = IosDisplay::from_screen(self.window.screen());
         if self.display_id.replace(display.id()) != display.id() {

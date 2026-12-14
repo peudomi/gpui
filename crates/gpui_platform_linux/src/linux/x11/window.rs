@@ -248,7 +248,7 @@ unsafe impl Send for RawWindow {}
 unsafe impl Sync for RawWindow {}
 
 #[derive(Default)]
-pub struct Callbacks {
+pub(crate) struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     input: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     active_status_change: Option<Box<dyn FnMut(bool)>>,
@@ -262,7 +262,7 @@ pub struct Callbacks {
     button_layout_changed: Option<Box<dyn FnMut()>>,
 }
 
-pub struct X11WindowState {
+pub(crate) struct X11WindowState {
     parent: Option<X11WindowStatePtr>,
     children: FxHashSet<xproto::Window>,
     client: X11ClientStatePtr,
@@ -295,7 +295,7 @@ pub struct X11WindowState {
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
-    pub handle: AnyWindowHandle,
+    pub(super) handle: AnyWindowHandle,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
@@ -320,7 +320,7 @@ impl X11WindowState {
 
 #[derive(Clone)]
 pub(crate) struct X11WindowStatePtr {
-    pub state: Rc<RefCell<X11WindowState>>,
+    pub(super) state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
@@ -467,7 +467,7 @@ pub(crate) fn handle_connection_error(err: ConnectionError) -> anyhow::Error {
 }
 
 impl X11WindowState {
-    pub fn new(
+    pub(crate) fn new(
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
@@ -921,7 +921,7 @@ impl X11WindowState {
     }
 }
 
-pub(crate) struct X11Window(pub X11WindowStatePtr);
+pub(crate) struct X11Window(pub(super) X11WindowStatePtr);
 
 impl Drop for X11Window {
     fn drop(&mut self) {
@@ -962,7 +962,7 @@ enum WmHintPropertyState {
 }
 
 impl X11Window {
-    pub fn new(
+    pub(crate) fn new(
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
@@ -1093,7 +1093,7 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
-    pub fn should_close(&self) -> bool {
+    pub(crate) fn should_close(&self) -> bool {
         let mut cb = self.callbacks.borrow_mut();
         if let Some(mut should_close) = cb.should_close.take() {
             let result = (should_close)();
@@ -1104,7 +1104,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<()> {
+    pub(crate) fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<()> {
         let state = self.state.borrow_mut();
         if event.atom == state.atoms._NET_WM_STATE {
             let was_fullscreen = state.fullscreen;
@@ -1212,17 +1212,17 @@ impl X11WindowStatePtr {
         Ok(())
     }
 
-    pub fn add_child(&self, child: xproto::Window) {
+    pub(crate) fn add_child(&self, child: xproto::Window) {
         let mut state = self.state.borrow_mut();
         state.children.insert(child);
     }
 
-    pub fn is_blocked(&self) -> bool {
+    pub(crate) fn is_blocked(&self) -> bool {
         let state = self.state.borrow();
         !state.children.is_empty()
     }
 
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         let state = self.state.borrow();
         let client = state.client.clone();
         let children = state.children.clone();
@@ -1242,7 +1242,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
+    pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
             // Expose events can present a frame before the refresh timer runs,
@@ -1254,7 +1254,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn handle_input(&self, input: PlatformInput) {
+    pub(crate) fn handle_input(&self, input: PlatformInput) {
         if self.is_blocked() {
             return;
         }
@@ -1282,7 +1282,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn handle_ime_commit(&self, text: String) {
+    pub(crate) fn handle_ime_commit(&self, text: String) {
         if self.is_blocked() {
             return;
         }
@@ -1295,7 +1295,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn handle_ime_preedit(&self, text: String) {
+    pub(crate) fn handle_ime_preedit(&self, text: String) {
         if self.is_blocked() {
             return;
         }
@@ -1308,7 +1308,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn handle_ime_unmark(&self) {
+    pub(crate) fn handle_ime_unmark(&self) {
         if self.is_blocked() {
             return;
         }
@@ -1321,7 +1321,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn handle_ime_delete(&self) {
+    pub(crate) fn handle_ime_delete(&self) {
         if self.is_blocked() {
             return;
         }
@@ -1336,7 +1336,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
+    pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
         let mut state = self.state.borrow_mut();
         let scale_factor = state.scale_factor;
         let mut bounds: Option<Bounds<Pixels>> = None;
@@ -1351,7 +1351,7 @@ impl X11WindowStatePtr {
         bounds.map(|b| b.scale(scale_factor))
     }
 
-    pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
+    pub(crate) fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
         let (is_resize, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
             let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
@@ -1405,7 +1405,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn set_active(&self, focus: bool) {
+    pub(crate) fn set_active(&self, focus: bool) {
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -1416,7 +1416,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn set_hovered(&self, focus: bool) {
+    pub(crate) fn set_hovered(&self, focus: bool) {
         let callback = self.callbacks.borrow_mut().hovered_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -1424,7 +1424,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn set_visibility(&self, visibility: WindowVisibility) {
+    pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
         if std::mem::replace(&mut self.state.borrow_mut().visibility, visibility) == visibility {
             return;
         }
@@ -1435,7 +1435,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn set_appearance(&mut self, appearance: WindowAppearance) {
+    pub(crate) fn set_appearance(&mut self, appearance: WindowAppearance) {
         let mut state = self.state.borrow_mut();
         state.appearance = appearance;
         state.update_transparency();
@@ -1448,7 +1448,7 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn set_button_layout(&self) {
+    pub(crate) fn set_button_layout(&self) {
         let callback = self.callbacks.borrow_mut().button_layout_changed.take();
         if let Some(mut fun) = callback {
             fun();

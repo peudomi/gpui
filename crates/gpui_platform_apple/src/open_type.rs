@@ -37,9 +37,9 @@ pub(crate) struct AddedFace {
 }
 
 impl AddedFace {
-    pub(crate) fn new(descriptor: CTFontDescriptor, font: &CTFont) -> Self {
+    pub(crate) fn new(descriptor: CTFontDescriptor, family: String, font: &CTFont) -> Self {
         Self {
-            family: font.family_name(),
+            family,
             weight: normalized_weight(font),
             italic: font.symbolic_traits() & kCTFontItalicTrait != 0,
             descriptor,
@@ -59,7 +59,7 @@ fn normalized_weight(font: &CTFont) -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn apply_features_and_fallbacks(
+pub(crate) fn apply_features_and_fallbacks(
     font: &mut FontKitFont,
     features: &FontFeatures,
     fallbacks: Option<&FontFallbacks>,
@@ -119,7 +119,7 @@ fn generate_feature_array(features: &FontFeatures) -> CFMutableArrayRef {
                 kCTFontOpenTypeFeatureTag as *const _,
                 kCTFontOpenTypeFeatureValue as *const _,
             ];
-            let tag = CFString::new(tag);
+            let tag = CFString::new(tag.as_ref());
             let value = CFNumber::from(*value as i32);
             let values = [tag.as_CFTypeRef(), value.as_CFTypeRef()];
             let dict = CFDictionaryCreate(

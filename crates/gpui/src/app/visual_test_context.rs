@@ -67,8 +67,8 @@ impl VisualTestAppContext {
 
         // Get the dispatcher and executors from the platform
         let dispatcher = platform.dispatcher().clone();
-        let background_executor = platform.background_executor();
         let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
 
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
 
@@ -127,11 +127,6 @@ impl VisualTestAppContext {
     ) -> Result<WindowHandle<V>> {
         use crate::{px, size};
         self.open_offscreen_window(size(px(1280.0), px(800.0)), build_root)
-    }
-
-    /// Returns whether screen capture is supported on this platform.
-    pub fn is_screen_capture_supported(&self) -> bool {
-        self.platform.is_screen_capture_supported()
     }
 
     /// Returns the text system used by this context.
