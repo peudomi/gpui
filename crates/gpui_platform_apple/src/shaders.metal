@@ -719,8 +719,8 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
 
   float2 st = ((input.position.xy - origin) / underline.bounds.size.height) -
               float2(0., 0.5);
-  float frequency = (M_PI_F * WAVE_FREQUENCY * underline.thickness) / underline.bounds.size.height;
-  float amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.height;
+  float frequency = (M_PI_F * WAVE_FREQUENCY * underline.wave_thickness) / underline.bounds.size.height;
+  float amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.height;
 
   float sine = sin(st.x * frequency) * amplitude;
   float dSine = cos(st.x * frequency) * amplitude * frequency;
@@ -739,6 +739,7 @@ struct MonochromeSpriteFragmentInput {
   float4 color [[flat]];
   float4 clip_distance;
   uint sprite_id [[flat]];
+  float4 tile_texel_centers [[flat]];
 };
 
 vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
@@ -761,7 +762,8 @@ vertex MonochromeSpriteFragmentInput monochrome_sprite_vertex(
       tile_position,
       color,
       {clip_distance.x, clip_distance.y, clip_distance.z, clip_distance.w},
-      sprite_id};
+      sprite_id,
+      tile_texel_centers(sprite.tile, atlas_size)};
 }
 
 fragment float4 monochrome_sprite_fragment(
@@ -774,8 +776,10 @@ fragment float4 monochrome_sprite_fragment(
 
   constexpr sampler atlas_texture_sampler(mag_filter::linear,
                                           min_filter::linear);
-  float4 sample =
-      atlas_texture.sample(atlas_texture_sampler, input.tile_position);
+  // A sprite drawn bigger than its tile, or rotated, samples past its outermost texel centers.
+  float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
+                               input.tile_texel_centers.zw);
+  float4 sample = atlas_texture.sample(atlas_texture_sampler, tile_position);
   float4 color = input.color;
   color.a *= sample.a *
              mask_alpha_at(input.position.xy, sprites[input.sprite_id].content_mask);

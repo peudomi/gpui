@@ -48,29 +48,29 @@ impl std::ops::Deref for WindowsWindow {
     }
 }
 
-pub struct WindowsWindowState {
-    pub origin: Cell<Point<Pixels>>,
-    pub logical_size: Cell<Size<Pixels>>,
-    pub min_size: Option<Size<Pixels>>,
-    pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
-    pub border_offset: WindowBorderOffset,
-    pub window_theme: RefCell<Option<Owned<HTHEME>>>,
-    pub appearance: Cell<WindowAppearance>,
-    pub background_appearance: Cell<WindowBackgroundAppearance>,
-    pub scale_factor: Cell<f32>,
-    pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+pub(crate) struct WindowsWindowState {
+    pub(crate) origin: Cell<Point<Pixels>>,
+    pub(crate) logical_size: Cell<Size<Pixels>>,
+    pub(crate) min_size: Option<Size<Pixels>>,
+    fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
+    pub(crate) border_offset: WindowBorderOffset,
+    pub(crate) window_theme: RefCell<Option<Owned<HTHEME>>>,
+    pub(crate) appearance: Cell<WindowAppearance>,
+    background_appearance: Cell<WindowBackgroundAppearance>,
+    pub(crate) scale_factor: Cell<f32>,
+    pub(crate) restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
-    pub callbacks: Callbacks,
-    pub frame_signal: Arc<PlatformFrameSignal>,
-    pub input_handler: Cell<Option<PlatformInputHandler>>,
-    pub ime_enabled: Cell<bool>,
-    pub pending_surrogate: Cell<Option<u16>>,
-    pub last_reported_modifiers: Cell<Option<Modifiers>>,
-    pub last_reported_capslock: Cell<Option<Capslock>>,
-    pub hovered: Cell<bool>,
-    pub mouse_tracking: Cell<bool>,
-    pub last_visibility: Cell<Option<WindowVisibility>>,
-    pub direct_manipulation: DirectManipulationHandler,
+    pub(crate) callbacks: Callbacks,
+    pub(crate) frame_signal: Arc<PlatformFrameSignal>,
+    pub(crate) input_handler: Cell<Option<PlatformInputHandler>>,
+    pub(crate) ime_enabled: Cell<bool>,
+    pub(crate) pending_surrogate: Cell<Option<u16>>,
+    pub(crate) last_reported_modifiers: Cell<Option<Modifiers>>,
+    pub(crate) last_reported_capslock: Cell<Option<Capslock>>,
+    pub(crate) hovered: Cell<bool>,
+    pub(crate) mouse_tracking: Cell<bool>,
+    pub(crate) last_visibility: Cell<Option<WindowVisibility>>,
+    pub(crate) direct_manipulation: DirectManipulationHandler,
     pub(crate) pen: crate::pen::PenInput,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
@@ -81,23 +81,23 @@ pub struct WindowsWindowState {
     /// from the previous frame),
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
-    pub force_render_pending: Cell<bool>,
+    pub(crate) force_render_pending: Cell<bool>,
 
-    pub click_state: ClickState,
-    pub current_cursor: Cell<Option<HCURSOR>>,
+    pub(crate) click_state: ClickState,
+    pub(crate) current_cursor: Cell<Option<HCURSOR>>,
     /// Shared with [`WindowsPlatformState::cursor_visible`].
-    pub cursor_visible: Arc<AtomicBool>,
-    pub nc_button_pressed: Cell<Option<u32>>,
+    pub(crate) cursor_visible: Arc<AtomicBool>,
+    pub(crate) nc_button_pressed: Cell<Option<u32>>,
 
-    pub display: Cell<WindowsDisplay>,
+    pub(crate) display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
-    pub(crate) a11y: RefCell<Option<A11yState>>,
+    pub(crate) a11y: A11yState,
     last_drag_session_cursor: Cell<Option<(i32, i32)>>,
-    pub mouse_position: Cell<Point<Pixels>>,
+    pub(crate) mouse_position: Cell<Point<Pixels>>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -209,7 +209,7 @@ impl WindowsWindowState {
             draw_coordinator,
             direct_manipulation,
             pen: crate::pen::PenInput::new(hwnd, pen_settings),
-            a11y: RefCell::new(None),
+            a11y: A11yState::default(),
             last_drag_session_cursor: Cell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
@@ -231,18 +231,20 @@ impl WindowsWindowState {
         }
     }
 
+    fn placement(&self) -> Result<WINDOWPLACEMENT> {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: The window is alive and placement has the required length.
+        unsafe { GetWindowPlacement(self.hwnd, &mut placement) }
+            .context("failed to get window placement")?;
+        Ok(placement)
+    }
+
     // Calculate the bounds used for saving and whether the window is maximized.
     fn calculate_window_bounds(&self) -> (Bounds<Pixels>, bool) {
-        let placement = unsafe {
-            let mut placement = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            GetWindowPlacement(self.hwnd, &mut placement)
-                .context("failed to get window placement")
-                .log_err();
-            placement
-        };
+        let placement = self.placement().log_err().unwrap_or_default();
         (
             calculate_client_rect(
                 placement.rcNormalPosition,
@@ -331,6 +333,46 @@ impl WindowsWindowInner {
             parent_hwnd: context.parent_hwnd,
             windows_build_number: context.windows_build_number,
         }))
+    }
+
+    // DWM can only measure the border once we have an HWND. Grow the restored
+    // frame upwards before showing it, keeping the requested client bounds.
+    fn reserve_visible_frame(&self) -> Result<()> {
+        let top = visible_frame_thickness(self.hwnd)?;
+        if top == 0 {
+            return Ok(());
+        }
+        if let Some(mut restored) = self.state.fullscreen.get() {
+            self.state.border_offset.set_top(top);
+            restored.y -= top;
+            restored.cy += top;
+            self.state.fullscreen.set(Some(restored));
+        } else {
+            let mut placement = self.state.placement()?;
+            placement.rcNormalPosition.top -= top;
+            placement.showCmd = SW_HIDE.0 as u32;
+            self.state.border_offset.set_top(top);
+            // SAFETY: This placement belongs to the still-hidden window being created.
+            if let Err(error) = unsafe { SetWindowPlacement(self.hwnd, &placement) } {
+                self.state.border_offset.set_top(0);
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn request_window_menu(&self, screen_position: LPARAM) {
+        // TrackPopupMenu pumps messages. Start it outside the GPUI update that requested it.
+        // SAFETY: The message carries only the window token and signed screen coordinates.
+        unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_GPUI_SHOW_WINDOW_MENU,
+                WPARAM(self.validation_number),
+                screen_position,
+            )
+        }
+        .log_err();
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
@@ -724,6 +766,8 @@ impl WindowsWindow {
         configure_dwm_dark_mode(hwnd, appearance);
         if matches!(params.kind, WindowKind::PopUp | WindowKind::Overlay) {
             hide_dwm_border(hwnd, windows_build_number);
+        } else if hide_title_bar && windows_build_number >= 22000 {
+            this.reserve_visible_frame().log_err();
         }
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
@@ -776,22 +820,23 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.request_frame.take();
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
-        // clone this `Rc` to prevent early release of the pointer
         let this = self.inner.clone();
-        self.inner
-            .executor
-            .spawn(async move {
-                this.dialog_owner.when_idle().await;
-                if this.destroyed.get() {
-                    return;
-                }
-                let handle = this.hwnd;
-                unsafe {
-                    let _ = RevokeDragDrop(handle);
-                    DestroyWindow(handle).log_err();
-                }
-            })
-            .detach();
+        let destruction = self.inner.executor.spawn(async move {
+            this.dialog_owner.when_idle().await;
+            if this.destroyed.get() {
+                return;
+            }
+            // SAFETY: the owner thread still has a live HWND and no dialog is using it.
+            unsafe {
+                RevokeDragDrop(this.hwnd).log_err();
+                DestroyWindow(this.hwnd).log_err();
+            }
+        });
+        if let Some(platform) = self.inner.platform.upgrade() {
+            platform.track_window_destruction(destruction);
+        } else {
+            destruction.detach();
+        }
     }
 }
 
@@ -1091,42 +1136,10 @@ impl PlatformWindow for WindowsWindow {
                         ShowWindowAsync(hwnd, SW_RESTORE).ok().log_err();
                     }
 
-                    SetActiveWindow(hwnd).ok();
-                    SetFocus(Some(hwnd)).ok();
+                    // Windows may deny activation. A launcher forwarding an open
+                    // request can grant permission with AllowSetForegroundWindow.
+                    let _ = SetForegroundWindow(hwnd);
                 }
-
-                // premium ragebait by windows, this is needed because the window
-                // must have received an input event to be able to set itself to foreground
-                // so let's just simulate user input as that seems to be the most reliable way
-                // some more info: https://gist.github.com/Aetopia/1581b40f00cc0cadc93a0e8ccb65dc8c
-                // bonus: this bug also doesn't manifest if you have vs attached to the process
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_MENU,
-                                dwFlags: KEYBD_EVENT_FLAGS(0),
-                                ..Default::default()
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_MENU,
-                                dwFlags: KEYEVENTF_KEYUP,
-                                ..Default::default()
-                            },
-                        },
-                    },
-                ];
-                unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-
-                // todo(windows)
-                // crate `windows 0.56` reports true as Err
-                unsafe { SetForegroundWindow(hwnd).as_bool() };
             })
             .detach();
     }
@@ -1380,6 +1393,19 @@ impl PlatformWindow for WindowsWindow {
             .update_ime_position(self.inner.hwnd, caret_position);
     }
 
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        let position = position.scale(self.scale_factor());
+        let mut screen = POINT {
+            x: position.x.as_f32().round() as i32,
+            y: position.y.as_f32().round() as i32,
+        };
+        // SAFETY: The window is alive and screen is a writable client point.
+        if unsafe { ClientToScreen(self.hwnd, &mut screen) }.as_bool() {
+            let packed = (screen.y as u32) << 16 | screen.x as u16 as u32;
+            self.request_window_menu(LPARAM(packed as isize));
+        }
+    }
+
     fn play_system_bell(&self) {
         // MB_OK: The sound specified as the Windows Default Beep sound.
         let _ = unsafe { MessageBeep(MB_OK) };
@@ -1399,23 +1425,21 @@ impl PlatformWindow for WindowsWindow {
             callback: callbacks.activation,
         };
 
-        *self.state.a11y.borrow_mut() = Some(A11yState {
+        *self.state.a11y.adapter.borrow_mut() = Some(A11yAdapter {
             adapter,
             activation_handler,
         });
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let events = {
-            let mut a11y = self.state.a11y.borrow_mut();
-            a11y.as_mut()
-                .and_then(|a11y| a11y.adapter.update_if_active(|| tree_update))
-        };
-        // The borrow must be dropped before raising events, because
+        let events = self
+            .state
+            .a11y
+            .with_adapter(|a11y| a11y.adapter.update_if_active(|| tree_update));
+        // Release the adapter before raising events, because
         // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
         // which may send a nested `WM_GETOBJECT` back into this window
-        // procedure, re-entering `handle_wm_getobject` which also borrows
-        // `self.state.a11y`.
+        // procedure, re-entering `handle_wm_getobject` which also needs the adapter.
         if let Some(events) = events {
             events.raise();
         }
@@ -1426,7 +1450,55 @@ impl PlatformWindow for WindowsWindow {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct A11yState {
+    adapter: RefCell<Option<A11yAdapter>>,
+    pending_focus: Cell<Option<bool>>,
+}
+
+impl A11yState {
+    pub(crate) fn with_adapter<T>(
+        &self,
+        f: impl FnOnce(&mut A11yAdapter) -> Option<T>,
+    ) -> Option<T> {
+        let result = self.adapter.borrow_mut().as_mut().and_then(f);
+        self.flush_pending_focus();
+        result
+    }
+
+    #[cfg(all(test, feature = "d3d11"))]
+    pub(crate) fn hold_adapter(&self) -> impl Drop + '_ {
+        let adapter = self.adapter.borrow_mut();
+        gpui_util::defer(move || {
+            drop(adapter);
+            self.flush_pending_focus();
+        })
+    }
+
+    fn flush_pending_focus(&self) {
+        if let Some(focused) = self.pending_focus.take() {
+            self.update_window_focus(focused);
+        }
+    }
+
+    pub(crate) fn update_window_focus(&self, focused: bool) {
+        // A nested message loop can run the activation task while AccessKit is still
+        // building the tree. The outer borrow will apply the latest focus on return.
+        let Ok(mut adapter) = self.adapter.try_borrow_mut() else {
+            self.pending_focus.set(Some(focused));
+            return;
+        };
+        let events = adapter
+            .as_mut()
+            .and_then(|a11y| a11y.adapter.update_window_focus_state(focused));
+        drop(adapter);
+        if let Some(events) = events {
+            events.raise();
+        }
+    }
+}
+
+pub(crate) struct A11yAdapter {
     pub(crate) adapter: accesskit_windows::Adapter,
     pub(crate) activation_handler: A11yActivationHandler,
 }
@@ -1687,7 +1759,7 @@ impl IDropSource_Impl for WindowsDragSource_Impl {
 }
 
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
+struct WindowsDragDropHandler(Rc<WindowsWindowInner>);
 
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
@@ -1848,7 +1920,7 @@ pub(crate) struct ClickState {
 }
 
 impl ClickState {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let double_click_spatial_tolerance_width = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
         let double_click_spatial_tolerance_height = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) };
         let double_click_interval = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
@@ -1865,7 +1937,7 @@ impl ClickState {
     }
 
     /// update self and return the needed click count
-    pub fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
+    pub(crate) fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
         if self.button.get() == button && self.is_double_click(new_position) {
             self.current_count.update(|it| it + 1);
         } else {
@@ -1878,7 +1950,7 @@ impl ClickState {
         self.current_count.get()
     }
 
-    pub fn system_update(&self, wparam: usize) {
+    pub(crate) fn system_update(&self, wparam: usize) {
         match wparam {
             // SPI_SETDOUBLECLKWIDTH
             29 => self
@@ -1945,14 +2017,18 @@ pub(crate) struct WindowBorderOffset {
     pub(crate) width_offset: Cell<i32>,
     pub(crate) height_offset: Cell<i32>,
     /// Distance from the window rect's top-left corner to the client area's, in device pixels.
-    /// The frame is not always split evenly: windows without a system title bar keep the client
-    /// top at the window top (see `handle_calc_client_size`), so all of `height_offset` is below.
+    /// Without a system title bar only the visible DWM border remains above the client.
     pub(crate) left_offset: Cell<i32>,
     pub(crate) top_offset: Cell<i32>,
     caption_height: Cell<i32>,
 }
 
 impl WindowBorderOffset {
+    fn set_top(&self, top: i32) {
+        let delta = top - self.top_offset.replace(top);
+        self.height_offset.set(self.height_offset.get() + delta);
+    }
+
     pub(crate) fn new(
         style: WINDOW_STYLE,
         ex_style: WINDOW_EX_STYLE,
@@ -1976,6 +2052,9 @@ impl WindowBorderOffset {
         let style = WINDOW_STYLE(get_window_long(hwnd, GWL_STYLE) as _);
         let ex_style = WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as _);
         let new = Self::new(style, ex_style, dpi, hide_title_bar)?;
+        if hide_title_bar && self.top_offset.get() > 0 {
+            new.set_top(visible_frame_thickness(hwnd).unwrap_or(self.top_offset.get()));
+        }
         self.left_offset.set(new.left_offset.get());
         self.top_offset.set(new.top_offset.get());
         self.width_offset.set(new.width_offset.get());
@@ -2180,6 +2259,20 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, b
     }
 }
 
+fn visible_frame_thickness(hwnd: HWND) -> Result<i32> {
+    let mut thickness = 0u32;
+    // SAFETY: The attribute writes a UINT into the supplied buffer.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,
+            (&raw mut thickness).cast(),
+            std::mem::size_of_val(&thickness) as u32,
+        )?;
+    }
+    Ok(thickness as i32)
+}
+
 /// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border.
 fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
     // DWMWA_BORDER_COLOR is available only on Windows 11 (build 22000) or later
@@ -2284,6 +2377,163 @@ mod tests {
     use super::{ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect};
     use gpui::{Bounds, DevicePixels, MouseButton, point, px, size};
     use std::{cell::Cell, time::Duration};
+
+    #[cfg(feature = "d3d11")]
+    fn with_custom_title_bar<T: 'static>(
+        inspect: impl FnOnce(&gpui::Window, super::HWND, Bounds<DevicePixels>) -> T + 'static,
+    ) -> anyhow::Result<Option<T>> {
+        use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::rc::Rc;
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::PostQuitMessage};
+
+        let result = Rc::new(Cell::new(None));
+        let headless = Rc::new(Cell::new(false));
+        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
+            let result = result.clone();
+            let headless = headless.clone();
+            move |cx| {
+                if cx.graphical_environment().is_none() {
+                    headless.set(true);
+                    cx.quit();
+                    return;
+                }
+                let bounds = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, move |window, cx| {
+                    let RawWindowHandle::Win32(handle) =
+                        HasWindowHandle::window_handle(window).unwrap().as_raw()
+                    else {
+                        unreachable!()
+                    };
+                    let hwnd = HWND(handle.hwnd.get() as _);
+                    let requested = bounds.to_device_pixels(window.scale_factor());
+                    result.set(Some(inspect(window, hwnd, requested)));
+                    cx.new(|_| Empty)
+                });
+                cx.foreground_executor()
+                    .spawn(async move {
+                        let _ = window.await;
+                        // SAFETY: This is the test's own UI thread.
+                        unsafe { PostQuitMessage(0) };
+                    })
+                    .detach();
+            }
+        });
+        if headless.get() {
+            return Ok(None);
+        }
+        Ok(Some(result.take().expect("window did not open")))
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn custom_title_bar_keeps_the_client_below_the_visible_frame() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO};
+        if crate::util::windows_build_number() < 22000 {
+            return Ok(());
+        }
+        let Some((info, thickness, requested)) = with_custom_title_bar(|_, hwnd, requested| {
+            let mut info = WINDOWINFO {
+                cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: The window is alive and info has the required size.
+            unsafe { GetWindowInfo(hwnd, &mut info) }.unwrap();
+            (
+                info,
+                super::visible_frame_thickness(hwnd).unwrap(),
+                requested,
+            )
+        })?
+        else {
+            return Ok(());
+        };
+        assert_eq!(info.rcClient.top - info.rcWindow.top, thickness);
+        assert_eq!(info.rcClient.top, requested.top().0);
+        assert_eq!(info.rcClient.bottom, requested.bottom().0);
+        Ok(())
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn custom_caption_requests_the_window_menu_at_the_release_point() -> anyhow::Result<()> {
+        use crate::{HiLoWord, WM_GPUI_SHOW_WINDOW_MENU};
+        use gpui::DispatchEventResult;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                HTCAPTION, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+            },
+        };
+
+        let Some((consumed, prevented, unhandled, explicit, expected)) =
+            with_custom_title_bar(|window, hwnd, bounds| {
+                let inner = super::window_from_hwnd(hwnd).unwrap();
+                let request = || {
+                    let mut msg = MSG::default();
+                    // SAFETY: Inspect only this window's posted request, without entering a modal loop.
+                    unsafe {
+                        PeekMessageW(
+                            &mut msg,
+                            Some(hwnd),
+                            WM_GPUI_SHOW_WINDOW_MENU,
+                            WM_GPUI_SHOW_WINDOW_MENU,
+                            PM_REMOVE,
+                        )
+                    }
+                    .as_bool()
+                    .then_some((
+                        i32::from(msg.lParam.signed_loword()),
+                        i32::from(msg.lParam.signed_hiword()),
+                    ))
+                };
+                let click = |result: DispatchEventResult| {
+                    inner
+                        .state
+                        .callbacks
+                        .input
+                        .set(Some(Box::new(move |_| result.clone())));
+                    let caption = Some(WPARAM(HTCAPTION as usize));
+                    // SAFETY: Both mouse messages carry coordinates, not pointers.
+                    unsafe {
+                        SendMessageW(hwnd, WM_NCRBUTTONDOWN, caption, Some(LPARAM(0x0010_fffc)));
+                        SendMessageW(hwnd, WM_NCRBUTTONUP, caption, Some(LPARAM(0x0011_fffd)));
+                    }
+                    request()
+                };
+                let consumed = click(DispatchEventResult::default());
+                let prevented = click(DispatchEventResult {
+                    propagate: true,
+                    default_prevented: true,
+                });
+                let unhandled = click(DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                });
+                window.show_window_menu(point(px(32.), px(16.)));
+                let offset = size(px(32.), px(16.)).to_device_pixels(window.scale_factor());
+                let expected = (
+                    bounds.origin.x.0 + offset.width.0,
+                    bounds.origin.y.0 + offset.height.0,
+                );
+                (consumed, prevented, unhandled, request(), expected)
+            })?
+        else {
+            return Ok(());
+        };
+        assert_eq!(consumed, None);
+        assert_eq!(prevented, None);
+        assert_eq!(unhandled, Some((-3, 17)));
+        assert_eq!(explicit, Some(expected));
+        Ok(())
+    }
 
     fn border(width: i32, height: i32, left: i32, top: i32) -> WindowBorderOffset {
         WindowBorderOffset {

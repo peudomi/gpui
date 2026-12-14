@@ -89,7 +89,7 @@ pub(crate) struct WindowRef {
 }
 
 impl WindowRef {
-    pub fn handle(&self) -> AnyWindowHandle {
+    pub(crate) fn handle(&self) -> AnyWindowHandle {
         self.window.state.borrow().handle
     }
 
@@ -125,7 +125,7 @@ enum RefreshState {
 
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum EventHandlerError {
+enum EventHandlerError {
     XCBConnectionError(ConnectionError),
     XIMClientError(xim::ClientError),
 }
@@ -154,7 +154,7 @@ impl From<xim::ClientError> for EventHandlerError {
 }
 
 #[derive(Debug, Default)]
-pub struct Xdnd {
+struct Xdnd {
     other_window: xproto::Window,
     drag_type: u32,
     retrieved: bool,
@@ -181,7 +181,7 @@ struct ScrollAxisState {
     scroll_value: Option<f32>,
 }
 
-pub struct X11ClientState {
+pub(crate) struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
     pub(crate) loop_handle: LoopHandle<'static, ()>,
@@ -216,12 +216,12 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
-    pub modifiers: Modifiers,
-    pub capslock: Capslock,
+    pub(super) modifiers: Modifiers,
+    pub(super) capslock: Capslock,
     // TODO: Can the other updates to `modifiers` be removed so that this is unnecessary?
     // capslock logic was done analog to modifiers
-    pub last_modifiers_changed_event: Modifiers,
-    pub last_capslock_changed_event: Capslock,
+    last_modifiers_changed_event: Modifiers,
+    last_capslock_changed_event: Capslock,
 
     pub(crate) compose_state: Option<xkbc::compose::State>,
     pub(crate) pre_edit_text: Option<String>,
@@ -240,18 +240,18 @@ pub struct X11ClientState {
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
     pub(crate) clipboard_item: Option<ClipboardItem>,
-    pub(crate) xdnd_state: Xdnd,
+    xdnd_state: Xdnd,
 }
 
 #[derive(Clone)]
-pub struct X11ClientStatePtr(pub Weak<RefCell<X11ClientState>>);
+pub(crate) struct X11ClientStatePtr(pub(super) Weak<RefCell<X11ClientState>>);
 
 impl X11ClientStatePtr {
-    pub fn get_client(&self) -> Option<X11Client> {
+    pub(super) fn get_client(&self) -> Option<X11Client> {
         self.0.upgrade().map(X11Client)
     }
 
-    pub fn drop_window(&self, x_window: u32) {
+    pub(super) fn drop_window(&self, x_window: u32) {
         let Some(client) = self.get_client() else {
             return;
         };
@@ -276,7 +276,7 @@ impl X11ClientStatePtr {
         state.cursor_styles.remove(&x_window);
     }
 
-    pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+    pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let Some(client) = self.get_client() else {
             return;
         };
@@ -499,7 +499,7 @@ impl X11Connection {
             None
         };
 
-        let background_executor = common.borrow().background_executor.clone();
+        let background_executor = common.borrow().foreground_executor.background_executor();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
@@ -655,10 +655,7 @@ impl X11Client {
         self.0.borrow().graphical_environment.clone()
     }
 
-    pub fn process_x11_events(
-        &self,
-        xcb_connection: &XCBConnection,
-    ) -> Result<(), EventHandlerError> {
+    fn process_x11_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
         loop {
             let mut events = Vec::new();
             let mut windows_to_refresh = FxHashSet::default();
@@ -820,7 +817,7 @@ impl X11Client {
         Ok(())
     }
 
-    pub fn enable_ime(&self) {
+    pub(crate) fn enable_ime(&self) {
         let mut state = self.0.borrow_mut();
         if !state.has_xim() {
             return;
@@ -864,7 +861,7 @@ impl X11Client {
         state.restore_xim(ximc, xim_handler);
     }
 
-    pub fn reset_ime(&self) {
+    pub(crate) fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
         state.composing = false;
         if let Some(mut ximc) = state.ximc.take() {
@@ -910,7 +907,7 @@ impl X11Client {
             }
             Event::ClientMessage(event) => {
                 let window = self.get_window(event.window)?;
-                let [atom, arg1, arg2, arg3, arg4] = event.data.as_data32();
+                let [atom, _, arg2, arg3, arg4] = event.data.as_data32();
                 let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
 
                 if atom == delete_window_atom {
@@ -933,20 +930,29 @@ impl X11Client {
 
                 if event.type_ == state.atoms.XdndEnter {
                     state.xdnd_state.other_window = atom;
-                    if (arg1 & 0x1) == 0x1 {
-                        state.xdnd_state.drag_type = xdnd_get_supported_atom(
-                            &state.xcb_connection,
-                            &state.atoms,
-                            state.xdnd_state.other_window,
-                        );
-                    } else {
-                        if let Some(atom) = [arg2, arg3, arg4]
-                            .into_iter()
-                            .find(|atom| xdnd_is_atom_supported(*atom, &state.atoms))
-                        {
-                            state.xdnd_state.drag_type = atom;
-                        }
-                    }
+                    let atoms = &state.atoms;
+                    let supported_text = [
+                        atoms.TEXT_PLAIN_UTF8,
+                        atoms.TEXT_PLAIN,
+                        atoms.UTF8_STRING,
+                        atoms.TEXT,
+                        atoms.STRING,
+                    ];
+                    state.xdnd_state.drag_type =
+                        xdnd_enter_atom(event.data, atoms.TextUriList, &supported_text, |source| {
+                            get_reply(
+                                || "Failed to get XDnD supported atoms",
+                                state.xcb_connection.get_property(
+                                    false,
+                                    source,
+                                    atoms.XdndTypeList,
+                                    AtomEnum::ANY,
+                                    0,
+                                    1024,
+                                ),
+                            )
+                            .log_with_level(Level::Warn)
+                        });
                 } else if event.type_ == state.atoms.XdndLeave {
                     let position = state.xdnd_state.position;
                     drop(state);
@@ -1678,20 +1684,6 @@ impl X11Client {
         .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
     }
 
-    #[cfg(feature = "screen-capture")]
-    pub(crate) fn is_screen_capture_supported(&self) -> bool {
-        true
-    }
-
-    #[cfg(feature = "screen-capture")]
-    pub(crate) fn screen_capture_sources(
-        &self,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<Rc<dyn gpui::ScreenCaptureSource>>>>
-    {
-        let foreground_executor = self.0.borrow().common.borrow().foreground_executor.clone();
-        gpui::scap_screen_capture::scap_screen_sources(&foreground_executor)
-    }
-
     pub(crate) fn open_window(
         &self,
         handle: AnyWindowHandle,
@@ -1820,7 +1812,7 @@ impl X11Client {
 
     pub(crate) fn open_uri(&self, uri: &str) {
         open_uri_internal(
-            self.with_common(|c| c.background_executor.clone()),
+            self.with_common(|c| c.foreground_executor.background_executor()),
             uri,
             None,
             self.graphical_environment(),
@@ -1829,7 +1821,7 @@ impl X11Client {
 
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         reveal_path_internal(
-            self.with_common(|c| c.background_executor.clone()),
+            self.with_common(|c| c.foreground_executor.background_executor()),
             path,
             None,
             self.graphical_environment(),
@@ -2232,7 +2224,7 @@ impl X11ClientState {
 
 // Adapted from:
 // https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
-pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
+pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     if mode.dot_clock == 0 || mode.htotal == 0 || mode.vtotal == 0 {
         return Duration::from_millis(16);
     }
@@ -2382,41 +2374,38 @@ fn check_gtk_frame_extents_supported(
     supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
 }
 
-fn xdnd_is_atom_supported(atom: u32, atoms: &XcbAtoms) -> bool {
-    atom == atoms.TEXT
-        || atom == atoms.STRING
-        || atom == atoms.UTF8_STRING
-        || atom == atoms.TEXT_PLAIN
-        || atom == atoms.TEXT_PLAIN_UTF8
-        || atom == atoms.TextUriList
+fn xdnd_enter_atom(
+    data: ClientMessageData,
+    uri_list: xproto::Atom,
+    supported_text: &[xproto::Atom],
+    read_type_list: impl FnOnce(xproto::Window) -> Option<xproto::GetPropertyReply>,
+) -> xproto::Atom {
+    let [source, flags, first, second, third] = data.as_data32();
+    if flags & 1 != 0 {
+        let reply = read_type_list(source);
+        let offered = reply.as_ref().and_then(|reply| reply.value32());
+        xdnd_preferred_atom(offered.into_iter().flatten(), uri_list, supported_text)
+    } else {
+        xdnd_preferred_atom([first, second, third], uri_list, supported_text)
+    }
 }
 
-fn xdnd_get_supported_atom(
-    xcb_connection: &XCBConnection,
-    supported_atoms: &XcbAtoms,
-    target: xproto::Window,
-) -> u32 {
-    if let Some(reply) = get_reply(
-        || "Failed to get XDnD supported atoms",
-        xcb_connection.get_property(
-            false,
-            target,
-            supported_atoms.XdndTypeList,
-            AtomEnum::ANY,
-            0,
-            1024,
-        ),
-    )
-    .log_with_level(Level::Warn)
-        && let Some(atoms) = reply.value32()
-    {
-        for atom in atoms {
-            if xdnd_is_atom_supported(atom, supported_atoms) {
-                return atom;
-            }
+fn xdnd_preferred_atom(
+    offered: impl IntoIterator<Item = xproto::Atom>,
+    uri_list: xproto::Atom,
+    supported_text: &[xproto::Atom],
+) -> xproto::Atom {
+    let mut fallback = None;
+    for atom in offered {
+        // File drops need URLs; a plain-text offer may contain only bare paths.
+        if atom == uri_list {
+            return atom;
+        }
+        if fallback.is_none() && supported_text.contains(&atom) {
+            fallback = Some(atom);
         }
     }
-    0
+    fallback.unwrap_or(x11rb::NONE)
 }
 
 fn xdnd_send_finished(
@@ -2909,6 +2898,66 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdnd_enter_prefers_uri_list_for_inline_and_property_offers() {
+        let source = 100;
+        let destination = 200;
+        let enter: xproto::Atom = 300;
+        let plain: xproto::Atom = 10;
+        let plain_utf8: xproto::Atom = 11;
+        let uri_list: xproto::Atom = 12;
+        let extra: xproto::Atom = 13;
+        let supported_text = [plain_utf8, plain];
+
+        let inline = ClientMessageEvent::new(
+            32,
+            destination,
+            enter,
+            [source, 5 << 24, plain, plain_utf8, uri_list],
+        );
+        let property =
+            ClientMessageEvent::new(32, destination, enter, [source, (5 << 24) | 1, 0, 0, 0]);
+
+        let reply = xproto::GetPropertyReply {
+            format: 32,
+            type_: AtomEnum::ATOM.into(),
+            value_len: 4,
+            value: [plain, plain_utf8, uri_list, extra]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect(),
+            ..Default::default()
+        };
+
+        let inline_target = xdnd_enter_atom(inline.data, uri_list, &supported_text, |_| {
+            panic!("inline XdndEnter should not read XdndTypeList");
+        });
+        let property_target = xdnd_enter_atom(property.data, uri_list, &supported_text, |window| {
+            assert_eq!(window, source);
+            Some(reply)
+        });
+        assert_eq!([inline_target, property_target], [uri_list, uri_list]);
+    }
+
+    #[test]
+    fn xdnd_enter_falls_back_to_first_supported_text_or_none() {
+        let plain = 10;
+        let plain_utf8 = 11;
+        let uri_list = 12;
+        let unsupported = 20;
+        let supported_text = [plain_utf8, plain];
+        for ([first, second, third], expected) in [
+            ([unsupported, plain, plain_utf8], plain),
+            ([unsupported, 0, 0], x11rb::NONE),
+        ] {
+            let data = ClientMessageData::from([100, 5 << 24, first, second, third]);
+            assert_eq!(
+                xdnd_enter_atom(data, uri_list, &supported_text, |_| None),
+                expected
+            );
+        }
+    }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
         test_keymap_with_variant(layouts, "")

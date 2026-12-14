@@ -15,7 +15,7 @@ use gpui::{
     WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
 };
@@ -101,7 +101,7 @@ enum RenderTargetKind {
         disable_direct_composition: bool,
     },
     /// A texture that is read back or discarded, never presented.
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     Offscreen,
 }
 
@@ -284,7 +284,7 @@ impl D3D11Renderer {
     }
 
     /// Creates a renderer that draws into an offscreen texture instead of a window.
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     pub(crate) fn new_offscreen(
         directx_devices: &DirectXDevices,
         font_rendering_params: FontRenderingParams,
@@ -370,7 +370,7 @@ impl D3D11Renderer {
     }
 
     /// Submits recorded commands to the GPU without waiting for them.
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     pub(crate) fn flush(&self) {
         if let Some(devices) = &self.devices {
             unsafe { devices.device_context.Flush() };
@@ -378,7 +378,7 @@ impl D3D11Renderer {
     }
 
     /// Fails if the device was removed, which offscreen renderers don't recover from.
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     pub(crate) fn check_device(&self) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         unsafe { devices.device.GetDeviceRemovedReason() }
@@ -676,7 +676,7 @@ impl D3D11Renderer {
     }
 
     /// Copies the render target into a CPU-readable texture and returns it as RGBA.
-    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     pub(crate) fn read_render_target(&self) -> Result<image::RgbaImage> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let device = &devices.device;
@@ -1276,7 +1276,7 @@ impl DirectXResources {
                 height,
                 swap_chain_format,
             )?),
-            #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+            #[cfg(any(test, feature = "headless-renderer"))]
             RenderTargetKind::Offscreen => None,
         };
         if let Some(swap_chain) = &swap_chain
@@ -1323,7 +1323,7 @@ impl DirectXResources {
 }
 
 impl DirectXRenderPipelines {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device) -> Result<Self> {
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
@@ -1401,7 +1401,7 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
-    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
@@ -1413,7 +1413,7 @@ impl DirectComposition {
         })
     }
 
-    pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+    fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
             self.comp_target.SetRoot(&self.comp_visual)?;
@@ -1424,7 +1424,7 @@ impl DirectComposition {
 }
 
 impl DirectXGlobalElements {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
 

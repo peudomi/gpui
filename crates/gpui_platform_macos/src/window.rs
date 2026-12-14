@@ -40,14 +40,15 @@ use objc2::{
 )]
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
-    NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
-    NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
+    NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
+    NSEventModifierFlags, NSEventType, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement,
+    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -95,7 +96,7 @@ const NSFloatingWindowLevel: NSInteger = 3;
 #[allow(non_upper_case_globals)]
 const NSPopUpWindowLevel: NSInteger = 101;
 #[derive(PartialEq)]
-pub enum UserTabbingPreference {
+pub(crate) enum UserTabbingPreference {
     Never,
     Always,
     InFullScreen,
@@ -673,7 +674,6 @@ enum FrameSource {
 struct MacWindowState {
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
-    background_executor: BackgroundExecutor,
     native_window: *mut AnyObject,
     native_view: NonNull<AnyObject>,
     blurred_view: Option<*mut AnyObject>,
@@ -1036,7 +1036,7 @@ pub(crate) struct MacWindow(
 );
 
 impl MacWindow {
-    pub fn open(
+    pub(crate) fn open(
         handle: AnyWindowHandle,
         WindowParams {
             window_bounds,
@@ -1057,7 +1057,6 @@ impl MacWindow {
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
         foreground_executor: ForegroundExecutor,
-        background_executor: BackgroundExecutor,
         renderer_context: renderer::Context,
         marker: MainThreadMarker,
     ) -> Result<Self> {
@@ -1206,7 +1205,6 @@ impl MacWindow {
                 Mutex::new(MacWindowState {
                     handle,
                     foreground_executor,
-                    background_executor,
                     native_window,
                     native_view: native_view_ptr,
                     blurred_view: None,
@@ -1318,10 +1316,28 @@ impl MacWindow {
             native_view,
             setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawPolicy::DuringViewResize
             ];
+            // A frame drawn at a size the window has since left is shown at
+            // the top left rather than stretched to the new size, which shakes
+            // the content while the window is resized. AppKit sets the layer's
+            // contents gravity from this, so setting it on the layer has no effect.
+            let _: () = msg_send![
+            native_view,
+            setLayerContentsPlacement: NSViewLayerContentsPlacement::TopLeft
+            ];
 
             let native_view: *mut AnyObject = msg_send![native_view, autorelease];
             let _: () = msg_send![content_view, addSubview: native_view];
             let _: Bool = msg_send![native_window, makeFirstResponder: native_view];
+
+            // Zoom a window opened maximized before anything orders it front. AppKit
+            // animates `zoom:` only for a visible window.
+            // Position it first, so that it zooms on the right screen and is restored
+            // to the right place.
+            let is_maximized = matches!(window_bounds, WindowBounds::Maximized(_));
+            if is_maximized {
+                let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+                let _: () = msg_send![native_window, zoom: ptr::null_mut::<AnyObject>()];
+            }
 
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let main_window: *mut AnyObject = msg_send![app, mainWindow];
@@ -1430,7 +1446,10 @@ impl MacWindow {
             // Although we already specified the position using `initWithContentRect_styleMask_backing_defer_screen_`,
             // the window position might be incorrect if the main screen (the screen that contains the window that has focus)
             //  is different from the primary screen.
-            let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+            // A maximized window was positioned before it was zoomed.
+            if !is_maximized {
+                let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+            }
             {
                 let mut window_state = window.0.lock();
                 window_state.move_traffic_light();
@@ -1441,24 +1460,23 @@ impl MacWindow {
         })
     }
 
-    pub fn active_window() -> Option<AnyWindowHandle> {
+    pub(crate) fn active_window(marker: MainThreadMarker) -> Option<AnyWindowHandle> {
+        let app = NSApplication::sharedApplication(marker);
+        // The key window receives keyboard events. The main window can be a
+        // different document window when a panel has focus.
+        let window = app.keyWindow()?;
+        // SAFETY: AppKit returned a retained window on the main thread. Only
+        // GPUI's window and panel classes have the window state ivar.
         unsafe {
-            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let main_window: *mut AnyObject = msg_send![app, mainWindow];
-            if main_window.is_null() {
+            if !is_gpui_window(Retained::as_ptr(&window).cast_mut().cast()) {
                 return None;
             }
-
-            if msg_send![main_window, isKindOfClass: WINDOW_CLASS] {
-                let handle = get_window_state(&*main_window).lock().handle;
-                Some(handle)
-            } else {
-                None
-            }
+            let handle = window_state_if_set(&window)?.lock().handle;
+            Some(handle)
         }
     }
 
-    pub fn ordered_windows() -> Vec<AnyWindowHandle> {
+    pub(crate) fn ordered_windows() -> Vec<AnyWindowHandle> {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let windows: *mut AnyObject = msg_send![app, orderedWindows];
@@ -1477,7 +1495,7 @@ impl MacWindow {
         }
     }
 
-    pub fn get_user_tabbing_preference() -> Option<UserTabbingPreference> {
+    pub(crate) fn get_user_tabbing_preference() -> Option<UserTabbingPreference> {
         unsafe {
             let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
             let domain = ns_string("NSGlobalDomain");
@@ -3505,7 +3523,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                             weak_window_state,
                             lock.synthetic_drag_counter,
                             event.clone(),
-                            lock.background_executor.clone(),
+                            executor.background_executor(),
                         ))
                         .detach();
                 }

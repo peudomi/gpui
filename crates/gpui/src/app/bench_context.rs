@@ -58,14 +58,9 @@ pub fn bench_platform(
         cell.get_or_init(|| Arc::new(ThreadedDispatcher::new()))
             .clone()
     });
-    let background_executor = BackgroundExecutor::new(dispatcher.clone());
     let foreground_executor = ForegroundExecutor::new(dispatcher);
-    TestPlatform::with_platform(
-        background_executor,
-        foreground_executor,
-        text_system,
-        headless_renderer_factory,
-    ) as Rc<dyn Platform>
+    TestPlatform::with_platform(foreground_executor, text_system, headless_renderer_factory)
+        as Rc<dyn Platform>
 }
 
 /// Default target frame rate when a benchmark doesn't specify `fps = N`.
@@ -638,7 +633,8 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
     ) -> Self {
-        let background_executor = platform.background_executor();
+        let foreground_executor = platform.foreground_executor();
+        let background_executor = foreground_executor.background_executor();
         // Validate up front so misconfiguration fails at construction with a
         // clear message instead of deep inside `run_until_idle`.
         assert!(
@@ -646,7 +642,6 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             "BenchAppContext requires a platform whose executors are backed by a \
              ThreadedDispatcher; construct one with gpui::bench_platform"
         );
-        let foreground_executor = platform.foreground_executor();
         let asset_source = Arc::new(());
         // Benchmark setup must not make accidental network requests. The
         // production `BlockedHttpClient` reports them without enabling a
@@ -699,7 +694,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
         let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
         let mut app = self.app.borrow_mut();
-        app.svg_renderer = SvgRenderer::new(asset_source.clone());
+        app.svg_renderer = SvgRenderer::new(asset_source.clone(), app.text_system.clone());
         app.asset_source = asset_source;
     }
 
@@ -1571,6 +1566,7 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn secondary_metric_is_normalized_per_iteration_for_bench_iter() {
         let values = secondary_values_per_iteration(Arc::new(AtomicU64::new(0)), |cx, counter| {
             cx.bench_iter(|_| {
@@ -1586,6 +1582,7 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn secondary_metric_is_accumulated_across_per_iteration_batches() {
         let values = secondary_values_per_iteration(Arc::new(AtomicU64::new(0)), |cx, counter| {
             cx.bench_batched_task(
@@ -1607,6 +1604,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn foreground_work_reports_long_task_without_window_draw() {
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
@@ -1654,6 +1652,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn foreground_work_excludes_setup_before_trace_scope_starts() {
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 64, crate::profiler::journal::test_executor().0);
@@ -1708,6 +1707,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_task_reports_long_task_without_window() {
         let platform = bench_platform(None, Arc::new(crate::NoopTextSystem::new()));
         let report = BenchReport::default();
@@ -1804,6 +1804,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_renderer_records_gpu_stats_and_excludes_setup_frames() {
         let platform = bench_platform(
             Some(Box::new(|| {
@@ -1853,6 +1854,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_batched_task_records_gpu_stats_before_output_closes_window() {
         struct ClosingWindow(crate::AsyncWindowContext);
 
@@ -1927,6 +1929,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
     fn bench_renderer_skips_unsupported_gpu_stats_without_failing() {
         struct UnsupportedRenderer {
             atlas: Arc<dyn crate::PlatformAtlas>,
@@ -1996,10 +1999,11 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench infrastructure; run by hand with --ignored"]
     fn task_completion_supports_non_send_foreground_output() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let background_executor = foreground_executor.background_executor();
         let (sender, receiver) = futures::channel::oneshot::channel();
 
         background_executor

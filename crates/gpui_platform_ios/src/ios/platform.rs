@@ -17,10 +17,9 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    Action, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem, CursorStyle,
-    DummyKeyboardMapper, ForegroundExecutor, GestureTuning, Keymap, Menu, MenuItem,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
+    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, ForegroundExecutor,
+    GestureTuning, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
     ThermalState, WindowAppearance, WindowParams, px,
 };
 use gpui_platform_apple::{
@@ -49,7 +48,6 @@ pub struct IosPlatform(Rc<IosPlatformState>);
 
 pub(crate) struct IosPlatformState {
     pub(super) application: IosApplicationState,
-    background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     thermal_observer: RefCell<Option<ProcessInfoObserver>>,
@@ -67,15 +65,14 @@ impl Default for IosPlatform {
 
 impl IosPlatform {
     pub fn new() -> Self {
-        let dispatcher = Arc::new(AppleDispatcher::new());
+        let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
 
         let text_system: Arc<dyn PlatformTextSystem> =
             Arc::new(gpui_platform_apple::AppleTextSystem::new());
 
         let state = Rc::new(IosPlatformState {
             application: IosApplicationState::default(),
-            background_executor: BackgroundExecutor::new(dispatcher.clone()),
-            foreground_executor: ForegroundExecutor::new(dispatcher),
+            foreground_executor,
             text_system,
             thermal_observer: RefCell::new(None),
             power_mode_observer: RefCell::new(None),
@@ -207,10 +204,6 @@ impl Platform for IosPlatform {
         self.0.displays_changed_callback.set(callback);
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        self.0.background_executor.clone()
-    }
-
     fn foreground_executor(&self) -> ForegroundExecutor {
         self.0.foreground_executor.clone()
     }
@@ -240,14 +233,6 @@ impl Platform for IosPlatform {
 
     fn hide(&self) {
         // iOS apps cannot hide themselves
-    }
-
-    fn hide_other_apps(&self) {
-        // Not applicable on iOS
-    }
-
-    fn unhide_other_apps(&self) {
-        // Not applicable on iOS
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -358,10 +343,6 @@ impl Platform for IosPlatform {
         rx
     }
 
-    fn can_select_mixed_files_and_dirs(&self) -> bool {
-        false
-    }
-
     fn reveal_path(&self, _path: &Path) {
         // iOS doesn't have a file manager like Finder
     }
@@ -381,10 +362,6 @@ impl Platform for IosPlatform {
         // iOS handles app reopening through scene lifecycle
     }
 
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
-
     fn prevent_idle_sleep(&self, _reason: &str) -> Task<Result<gpui::ActivityGuard>> {
         Task::ready(Err(anyhow!(
             "Idle sleep prevention is not implemented for iOS"
@@ -397,27 +374,6 @@ impl Platform for IosPlatform {
 
     fn on_memory_warning(&self, callback: Box<dyn FnMut()>) {
         self.0.application.memory_warning.set(callback);
-    }
-
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {
-        // iOS doesn't have a menu bar
-        // Could potentially integrate with UIMenuBuilder for context menus
-    }
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {
-        // iOS doesn't have a dock menu
-    }
-
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {
-        // Not applicable on iOS
-    }
-
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {
-        // Not applicable on iOS
-    }
-
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        // Not applicable on iOS
     }
 
     fn app_path(&self) -> Result<PathBuf> {
@@ -463,19 +419,25 @@ impl Platform for IosPlatform {
         let url = url.to_string();
         let username = username.to_string();
         let password = password.to_vec();
-        self.background_executor()
+        self.0
+            .foreground_executor
+            .background_executor()
             .spawn(async move { Ok(keychain::write_credentials(&url, &username, &password)?) })
     }
 
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let url = url.to_string();
-        self.background_executor()
+        self.0
+            .foreground_executor
+            .background_executor()
             .spawn(async move { Ok(keychain::read_credentials(&url)?) })
     }
 
     fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
         let url = url.to_string();
-        self.background_executor()
+        self.0
+            .foreground_executor
+            .background_executor()
             .spawn(async move { Ok(keychain::delete_credentials(&url)?) })
     }
 
@@ -503,10 +465,6 @@ impl Platform for IosPlatform {
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(IosKeyboardLayout)
-    }
-
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(DummyKeyboardMapper)
     }
 }
 

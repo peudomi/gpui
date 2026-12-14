@@ -1,5 +1,12 @@
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
+#![cfg_attr(
+    test,
+    expect(
+        unreachable_pub,
+        reason = "actions! generates public actions in private test modules"
+    )
+)]
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
 
 pub extern crate accesskit;
@@ -35,6 +42,7 @@ mod color;
 mod element;
 mod elements;
 mod executor;
+mod file_system;
 mod geometry;
 mod gestures;
 mod global;
@@ -70,14 +78,6 @@ pub use debug_overlay::*;
 
 #[cfg(gpui_hot_reload)]
 mod hot_reload;
-#[cfg(any(
-    test,
-    target_os = "windows",
-    target_os = "linux",
-    target_family = "wasm",
-    feature = "test-support",
-    feature = "bench-support"
-))]
 pub mod queue;
 
 #[cfg(any(test, feature = "bench-support"))]
@@ -108,7 +108,6 @@ pub mod private {
     pub use serde_json;
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 
 pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
@@ -121,6 +120,7 @@ pub use color::*;
 pub use element::*;
 pub use elements::*;
 pub use executor::*;
+pub(crate) use file_system::{FileSystem, LocalFileSystem, ReadLimit};
 pub use geometry::*;
 pub use gestures::*;
 pub use global::*;
