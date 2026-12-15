@@ -1106,6 +1106,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
+ "clap_derive",
 ]
 
 [[package]]
@@ -1114,8 +1115,22 @@ version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
+ "anstream",
  "anstyle",
  "clap_lex",
+ "strsim",
+]
+
+[[package]]
+name = "clap_derive"
+version = "4.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
+dependencies = [
+ "heck 0.5.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1906,6 +1921,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "escape8259"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f1f0d310082fd5de539d4f41601182241147498444a7695c520288a0cdbead6"
 
 [[package]]
 name = "etagere"
@@ -3263,7 +3284,6 @@ dependencies = [
  "gpui_platform_web",
  "gpui_platform_windows",
  "gpui_renderer_wgpu",
- "image",
 ]
 
 [[package]]
@@ -3273,28 +3293,21 @@ dependencies = [
  "anyhow",
  "async-task",
  "block2 0.6.2",
- "cbindgen 0.29.4",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "core-graphics 0.24.0",
  "core-text",
  "dispatch2",
- "etagere 0.3.1",
  "futures",
  "gpui",
- "gpui_shader",
  "gpui_util",
- "image",
  "libc",
  "log",
  "mach2 0.8.1",
  "objc2 0.6.5",
  "objc2-core-foundation",
- "objc2-core-graphics",
  "objc2-core-text",
- "objc2-core-video",
  "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-security",
  "parking_lot",
@@ -3314,6 +3327,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "gpui_platform_apple",
+ "gpui_renderer_metal",
  "log",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -3355,7 +3369,6 @@ dependencies = [
  "parking_lot",
  "raw-window-handle",
  "smallvec",
- "strum",
  "url",
  "uuid",
  "wayland-backend",
@@ -3385,11 +3398,14 @@ dependencies = [
  "foreign-types",
  "futures",
  "gpui",
+ "gpui-macros",
  "gpui_platform_apple",
+ "gpui_renderer_metal",
  "gpui_scheduler",
  "gpui_util",
- "image",
+ "inventory",
  "itertools 0.14.0",
+ "libtest-mimic",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -3447,6 +3463,7 @@ dependencies = [
  "embed-resource",
  "futures",
  "gpui",
+ "gpui_platform_windows",
  "gpui_renderer_d3d11",
  "gpui_scheduler",
  "gpui_util",
@@ -3483,11 +3500,33 @@ dependencies = [
  "gpui",
  "gpui_shader",
  "gpui_util",
- "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "gpui_renderer_metal"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "cbindgen 0.29.4",
+ "dispatch2",
+ "etagere 0.3.1",
+ "gpui",
+ "gpui_shader",
+ "gpui_util",
+ "log",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "parking_lot",
 ]
 
 [[package]]
@@ -4357,6 +4396,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "libtest-mimic"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14e6ba06f0ade6e504aff834d7c34298e5155c6baca353cc6a4aaff2f9fd7f33"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "clap",
+ "escape8259",
 ]
 
 [[package]]
@@ -6976,6 +7027,12 @@ dependencies = [
  "proc-macro2",
  "quote",
 ]
+
+[[package]]
+name = "strsim"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "strum"

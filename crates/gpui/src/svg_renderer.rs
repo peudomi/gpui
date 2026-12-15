@@ -1,9 +1,11 @@
+use crate::ImageFrame;
 use crate::{
-    AssetSource, DevicePixels, FileSystem, Font, FontId, FontStyle, FontWeight, GenericFontFamily,
-    IsZero, ReadLimit, RenderImage, Result, SharedString, Size, TextSystem, swap_rgba_pa_to_bgra,
+    AssetSource, DevicePixels, Font, FontId, FontStyle, FontWeight, GenericFontFamily, IsZero,
+    RenderImage, Result, SharedString, Size, TextSystem,
+    file_system::{FileSystem, ReadLimit},
+    swap_rgba_pa_to_bgra,
 };
 use gpui_util::collections::FxHashMap;
-use image::Frame;
 use parking_lot::Mutex;
 use resvg::tiny_skia::Pixmap;
 use smallvec::SmallVec;
@@ -233,14 +235,16 @@ impl SvgRenderer {
             ),
         };
         let pixmap = rasterize_tree(&svg.0, size)?;
-        let mut buffer =
-            image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut buffer = pixmap.take();
 
         for pixel in buffer.chunks_exact_mut(4) {
             swap_rgba_pa_to_bgra(pixel);
         }
 
-        let mut image = RenderImage::new(SmallVec::from_const([Frame::new(buffer)]));
+        let frame = ImageFrame::from_bgra(width, height, buffer, std::time::Duration::ZERO)
+            .expect("pixmap has exactly four bytes per pixel");
+        let mut image = RenderImage::from_frames([frame]);
         image.scale_factor = image_scale_factor;
         Ok(Arc::new(image))
     }
@@ -309,8 +313,10 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
         log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE})");
     }
     let scale = (MAX_SIZE / width).min(MAX_SIZE / height).min(1.0);
-    width *= scale;
-    height *= scale;
+    if scale < 1.0 && width > 0.0 && height > 0.0 {
+        width = (width * scale).max(1.0);
+        height = (height * scale).max(1.0);
+    }
 
     // Render the SVG to a pixmap with the specified width and height.
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
@@ -543,6 +549,29 @@ mod tests {
         let image = renderer.render_parsed(&svg, SvgSize::ExactSize(requested_size))?;
 
         assert_eq!(image.size(0), requested_size);
+        Ok(())
+    }
+
+    #[test]
+    fn capping_large_svg_rasters_preserves_the_thin_side() -> Result<()> {
+        let renderer = test_renderer();
+        let svg = renderer
+            .parse_svg(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#)?;
+        let invalid = Size::new(DevicePixels(0), DevicePixels(10_000));
+        assert!(matches!(
+            renderer.render_parsed(&svg, SvgSize::ExactSize(invalid)),
+            Err(usvg::Error::InvalidSize)
+        ));
+        for ((width, height), (expected_width, expected_height)) in
+            [((1, 10_000), (1, 8192)), ((10_000, 1), (8192, 1))]
+        {
+            let size = Size::new(DevicePixels(width), DevicePixels(height));
+            let image = renderer.render_parsed(&svg, SvgSize::ExactSize(size))?;
+            assert_eq!(
+                image.size(0),
+                Size::new(DevicePixels(expected_width), DevicePixels(expected_height))
+            );
+        }
         Ok(())
     }
 
