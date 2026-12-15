@@ -1642,29 +1642,6 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
-    fn move_to(&mut self, origin: Point<Pixels>) {
-        let this = self.0.lock();
-        let native_window = this.native_window;
-        let closed = this.closed.clone();
-        this.foreground_executor
-            .spawn(async move {
-                if_window_not_closed(closed, || unsafe {
-                    let screen: *mut AnyObject = msg_send![native_window, screen];
-                    if screen.is_null() {
-                        return;
-                    }
-                    let screen_frame: NSRect = msg_send![screen, frame];
-                    let window_frame: NSRect = msg_send![native_window, frame];
-                    let x = screen_frame.origin.x + origin.x.as_f32() as f64;
-                    let y = screen_frame.size.height
-                        - (origin.y.as_f32() as f64 - screen_frame.origin.y)
-                        - window_frame.size.height;
-                    let _: () = msg_send![native_window, setFrameOrigin: NSPoint::new(x, y)];
-                })
-            })
-            .detach();
-    }
-
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
         let state = self.0.clone();
         let (window, closed, foreground_executor) = {

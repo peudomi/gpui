@@ -1191,46 +1191,6 @@ impl PlatformWindow for WindowsWindow {
         self.state.input_handler.take()
     }
 
-    fn move_to(&mut self, origin: Point<Pixels>) {
-        let this = self.inner.clone();
-        let scale_factor = self.scale_factor();
-        self.inner
-            .resources
-            .executor
-            .spawn(async move {
-                let target_x = (origin.x.as_f32() * scale_factor).round() as i32;
-                let target_y = (origin.y.as_f32() * scale_factor).round() as i32;
-                unsafe {
-                    let mut window_rect = RECT::default();
-                    if GetWindowRect(this.hwnd, &mut window_rect)
-                        .log_err()
-                        .is_none()
-                    {
-                        return;
-                    }
-                    // `WM_MOVE` reports the client area but `SetWindowPos`
-                    // places the window rect; see pitfalls 20.
-                    let mut client_origin = POINT::default();
-                    if !ClientToScreen(this.hwnd, &mut client_origin).as_bool() {
-                        return;
-                    }
-                    let x = target_x - (client_origin.x - window_rect.left);
-                    let y = target_y - (client_origin.y - window_rect.top);
-                    SetWindowPos(
-                        this.hwnd,
-                        None,
-                        x,
-                        y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                    .log_err();
-                }
-            })
-            .detach();
-    }
-
     fn set_accepts_drags(&self, accepts: bool) {
         // Applied synchronously: a window opting out mid-gesture has to stop
         // being a destination before the next dragging event arrives.

@@ -6961,12 +6961,6 @@ impl Window {
         }
     }
 
-    /// Moves the window so its top-left corner sits at `origin`, in global
-    /// window coordinates.
-    pub fn set_origin(&mut self, origin: Point<Pixels>) {
-        self.platform_window.move_to(origin);
-    }
-
     /// Whether this window participates in drag-and-drop destination routing.
     /// A window being dragged along with the pointer turns this off so drops
     /// pass through it to the window beneath.

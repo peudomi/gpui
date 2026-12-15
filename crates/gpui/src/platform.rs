@@ -1311,7 +1311,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ///
     /// The size has the same meaning as [`Self::content_size`].
     fn resize(&mut self, size: Size<Pixels>);
-    fn move_to(&mut self, _origin: Point<Pixels>) {}
     fn set_accepts_drags(&self, _accepts: bool) {}
     /// Requests new bounds (origin and size) in the same terms as
     /// [`Self::bounds`]; see [`crate::Window::set_bounds`] for how each
