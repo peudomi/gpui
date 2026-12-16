@@ -579,9 +579,15 @@ mod tests {
         side: i32,
     ) -> image::RgbaImage {
         scene.finish();
-        renderer
+        let image = renderer
             .render_scene_to_image(scene, size(DevicePixels(side), DevicePixels(side)))
-            .unwrap()
+            .unwrap();
+        let rgba = image
+            .pixels()
+            .iter()
+            .flat_map(|&[blue, green, red, alpha]| [red, green, blue, alpha])
+            .collect();
+        image::RgbaImage::from_raw(side as u32, side as u32, rgba).unwrap()
     }
 
     #[test]

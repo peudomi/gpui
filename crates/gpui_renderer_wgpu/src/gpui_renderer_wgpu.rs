@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod cosmic_text_system;
 mod shader_quad;
 mod wgpu_atlas;
