@@ -943,6 +943,9 @@ impl Element for ScrollBounce {
                 }
             });
         }
+        if let Some(axis) = crate::reveal_tab_focus::scroll_axes(&mut self.child) {
+            crate::reveal_tab_focus::viewport(window, self.handle.clone(), axis);
+        }
         window.with_content_mask(
             Some(ContentMask {
                 bounds,
