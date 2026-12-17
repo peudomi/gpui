@@ -7,7 +7,7 @@ copying pixels through the CPU.
 
 It covers render pipelines with several color targets, depth and 4x MSAA,
 compute pipelines with storage buffers and 2D or 2D array storage textures
-(read-write `R32Float` on every device, other formats where
+(read-write `R32Float` on Metal tier 1 devices and up, other formats where
 `Capabilities::read_write_storage_textures` says so), and texture reads:
 `GpuDevice::read_texture_blocking`, and `ReadFuture`s from
 `GpuDevice::read_texture` and `Frame::read_texture` that finish when the GPU
