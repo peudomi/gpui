@@ -1,6 +1,8 @@
 use crate::{
-    BufferDesc, Capabilities, GpuError, Limits, RenderPassDesc, RenderPipelineDesc, SamplerDesc,
-    ShaderSource, TextureData, TextureDesc, TextureRegion, Viewport, types::TextureInfo,
+    BufferDesc, Capabilities, ComputePipelineDesc, GpuError, Limits, ReadFuture, RenderPassDesc,
+    RenderPipelineDesc, SamplerDesc, ShaderSource, TextureData, TextureDesc, TextureRegion,
+    Viewport,
+    types::{MAX_COLOR_ATTACHMENTS, MAX_DISPATCH_GROUPS, TextureInfo},
 };
 use std::{marker::PhantomData, ops::Range, rc::Rc};
 
@@ -45,7 +47,8 @@ impl Device {
             max_texture_dimension_2d: 16384,
             max_texture_array_layers: 2048,
             uniform_offset_alignment: 256,
-            max_color_attachments: 4,
+            max_color_attachments: MAX_COLOR_ATTACHMENTS,
+            max_dispatch_groups: MAX_DISPATCH_GROUPS,
         }
     }
 
@@ -53,6 +56,7 @@ impl Device {
         Capabilities {
             compute: false,
             transient_attachments: false,
+            read_write_storage_textures: false,
         }
     }
 
@@ -87,6 +91,13 @@ impl Device {
         unsupported()
     }
 
+    pub(crate) fn create_compute_pipeline(
+        &self,
+        _: &ComputePipelineDesc<'_>,
+    ) -> Result<ComputePipeline, GpuError> {
+        unsupported()
+    }
+
     #[cfg(feature = "gpui")]
     pub(crate) fn begin_frame(&self, _: &gpui::Window) -> Result<Frame<'_>, GpuError> {
         unsupported()
@@ -94,6 +105,10 @@ impl Device {
 
     pub(crate) fn begin_default_frame(&self) -> Result<Frame<'_>, GpuError> {
         unsupported()
+    }
+
+    pub(crate) fn read_texture(&self, _: &Texture, _: TextureRegion) -> ReadFuture {
+        ReadFuture::ready(unsupported())
     }
 
     pub(crate) fn read_texture_blocking(
@@ -125,6 +140,8 @@ pub(crate) struct Sampler;
 pub(crate) struct Shader;
 
 pub(crate) struct RenderPipeline;
+
+pub(crate) struct ComputePipeline;
 
 pub(crate) struct Frame<'a>(PhantomData<&'a Device>);
 
@@ -164,6 +181,14 @@ impl Frame<'_> {
         unsupported()
     }
 
+    pub(crate) fn compute_pass(&mut self) -> Result<ComputePass<'_>, GpuError> {
+        unsupported()
+    }
+
+    pub(crate) fn read_texture(&mut self, _: &Texture, _: TextureRegion) -> ReadFuture {
+        ReadFuture::ready(unsupported())
+    }
+
     pub(crate) fn submit(self) -> Result<(), GpuError> {
         unsupported()
     }
@@ -195,6 +220,30 @@ impl RenderPass<'_> {
     pub(crate) fn set_viewport(&mut self, _: Viewport) {}
 
     pub(crate) fn draw(&mut self, _: Range<u32>) -> Result<(), GpuError> {
+        unsupported()
+    }
+}
+
+pub(crate) struct ComputePass<'a>(PhantomData<&'a mut ()>);
+
+impl ComputePass<'_> {
+    pub(crate) fn set_pipeline(&mut self, _: &ComputePipeline) -> Result<(), GpuError> {
+        unsupported()
+    }
+
+    pub(crate) fn set_buffer(&mut self, _: u32, _: &Buffer, _: u64) -> Result<(), GpuError> {
+        unsupported()
+    }
+
+    pub(crate) fn set_texture(&mut self, _: u32, _: &Texture) -> Result<(), GpuError> {
+        unsupported()
+    }
+
+    pub(crate) fn set_sampler(&mut self, _: u32, _: &Sampler) -> Result<(), GpuError> {
+        unsupported()
+    }
+
+    pub(crate) fn dispatch(&mut self, _: [u32; 3]) -> Result<(), GpuError> {
         unsupported()
     }
 }

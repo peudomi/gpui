@@ -1,7 +1,7 @@
 use crate::{Shader, Texture};
 
 /// Why a GPU call failed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GpuError {
     /// An argument breaks a documented rule.
@@ -19,8 +19,8 @@ pub enum GpuError {
     /// The device was lost. Create the device and its resources again.
     #[error("the GPU device was lost")]
     DeviceLost,
-    /// The device was dropped before the work finished.
-    #[error("the GPU device was dropped")]
+    /// The work was dropped before it was submitted.
+    #[error("the GPU work was dropped before it was submitted")]
     Dropped,
     /// The backend doesn't implement this yet.
     #[error("{0} is not supported on this backend yet")]
@@ -179,8 +179,15 @@ impl<'a> TextureDesc<'a> {
         {
             return invalid("transient textures are single-level render targets only".into());
         }
-        if self.format.is_depth() && self.usage.contains(TextureUsage::STORAGE) {
-            return invalid("depth textures can't be storage textures".into());
+        if self.usage.contains(TextureUsage::STORAGE)
+            && (self.format.is_depth()
+                || self.format == TextureFormat::Bgra8Unorm
+                || self.sample_count > 1)
+        {
+            return invalid(format!(
+                "{:?} textures with {} samples can't be storage textures",
+                self.format, self.sample_count
+            ));
         }
         Ok(())
     }
@@ -456,6 +463,17 @@ pub struct RenderPipelineDesc<'a> {
     pub sample_count: u32,
 }
 
+/// A compute pipeline running one `@compute` entry point.
+#[derive(Clone, Copy)]
+pub struct ComputePipelineDesc<'a> {
+    /// A name for debuggers.
+    pub label: Option<&'a str>,
+    /// The shader holding the entry point.
+    pub shader: &'a Shader,
+    /// The WGSL `@compute` function. Its `@workgroup_size` must be constant.
+    pub entry: &'a str,
+}
+
 /// What a pass does with an attachment's previous contents.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LoadOp<T> {
@@ -520,6 +538,9 @@ impl RenderPassDesc<'_> {
         else {
             return invalid("a render pass needs an attachment");
         };
+        if self.color.len() > MAX_COLOR_ATTACHMENTS as usize {
+            return invalid("too many color attachments");
+        }
         let (size, samples) = (first.size(), first.sample_count());
         for attachment in self.color {
             let texture = attachment.texture;
@@ -661,6 +682,9 @@ pub struct Viewport {
     pub max_depth: f32,
 }
 
+pub(crate) const MAX_COLOR_ATTACHMENTS: u32 = 4;
+pub(crate) const MAX_DISPATCH_GROUPS: u32 = 65535;
+
 /// Device limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -672,6 +696,8 @@ pub struct Limits {
     pub uniform_offset_alignment: u64,
     /// Most color attachments.
     pub max_color_attachments: u32,
+    /// Most workgroups along each axis of one dispatch.
+    pub max_dispatch_groups: u32,
 }
 
 /// Optional device features.
@@ -681,6 +707,8 @@ pub struct Capabilities {
     pub compute: bool,
     /// Transient attachments take no memory.
     pub transient_attachments: bool,
+    /// Shaders can both read and write a storage texture.
+    pub read_write_storage_textures: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

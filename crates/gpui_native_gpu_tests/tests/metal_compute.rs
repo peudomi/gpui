@@ -1,0 +1,305 @@
+#![cfg(any(target_os = "macos", target_os = "ios"))]
+
+use futures::{FutureExt as _, executor::block_on};
+use gpui_native_gpu::{
+    BufferDesc, BufferUsage, ColorAttachment, ColorTarget, ComputePipelineDesc, Extent, GpuDevice,
+    GpuError, LoadOp, RenderPassDesc, RenderPipelineDesc, StoreOp, Texture, TextureDesc,
+    TextureFormat, TextureRegion, TextureUsage, Topology,
+};
+use gpui_native_gpu_tests::{COMPUTE, TARGETS};
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
+
+const SIDE: u32 = 32;
+
+fn device() -> GpuDevice {
+    let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
+    let queue = device.newCommandQueue().expect("a command queue");
+    GpuDevice::from_raw(device, queue).unwrap()
+}
+
+fn texture(device: &GpuDevice, format: TextureFormat, usage: TextureUsage) -> Texture {
+    device
+        .create_texture(&TextureDesc::new(Extent::new(SIDE, SIDE), format, usage))
+        .unwrap()
+}
+
+fn buffer(
+    device: &GpuDevice,
+    size: u64,
+    usage: BufferUsage,
+    contents: Option<&[u8]>,
+) -> gpui_native_gpu::Buffer {
+    device
+        .create_buffer(
+            &BufferDesc {
+                label: None,
+                size,
+                usage,
+            },
+            contents,
+        )
+        .unwrap()
+}
+
+fn half(value: f32) -> [u8; 2] {
+    if value == 0. {
+        return [0, 0];
+    }
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let half = ((bits >> 16) & 0x8000) | ((exponent as u32) << 10) | ((bits >> 13) & 0x3ff);
+    (half as u16).to_ne_bytes()
+}
+
+#[test]
+fn compute_fills_storage_textures_and_counts_in_storage_buffers() {
+    let device = device();
+    assert!(device.capabilities().compute);
+    let shader = device.create_shader(&COMPUTE).unwrap();
+    let pipeline = |entry| {
+        device
+            .create_compute_pipeline(&ComputePipelineDesc {
+                label: Some(entry),
+                shader: &shader,
+                entry,
+            })
+            .unwrap()
+    };
+    let (fill, report) = (pipeline("fill"), pipeline("report"));
+    let pattern = texture(
+        &device,
+        TextureFormat::Rgba8Unorm,
+        TextureUsage::STORAGE | TextureUsage::SAMPLED,
+    );
+    let count = texture(&device, TextureFormat::R32Float, TextureUsage::STORAGE);
+    let blue = buffer(
+        &device,
+        16,
+        BufferUsage::UNIFORM,
+        Some(&[1f32, 0., 0., 0.].map(f32::to_ne_bytes).concat()),
+    );
+    let counts = buffer(&device, 16, BufferUsage::STORAGE, None);
+
+    let mut frame = device.begin_frame_on_default_queue().unwrap();
+    {
+        let mut pass = frame.compute_pass().unwrap();
+        assert!(matches!(
+            pass.dispatch([1, 1, 1]),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        pass.set_pipeline(&fill).unwrap();
+        pass.set_buffer(0, &blue, 0).unwrap();
+        pass.set_texture(1, &pattern).unwrap();
+        assert!(matches!(
+            pass.set_texture(3, &pattern),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        pass.set_buffer(2, &counts, 0).unwrap();
+        pass.dispatch([SIDE / 8, SIDE / 8, 1]).unwrap();
+        assert!(matches!(
+            pass.dispatch([65536, 1, 1]),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        pass.set_pipeline(&report).unwrap();
+        pass.set_buffer(2, &counts, 0).unwrap();
+        pass.set_texture(3, &count).unwrap();
+        pass.dispatch([1, 1, 1]).unwrap();
+    }
+    let pattern_read = frame.read_texture(&pattern, TextureRegion::whole(&pattern));
+    let count_read = frame.read_texture(
+        &count,
+        TextureRegion {
+            width: 1,
+            height: 1,
+            ..Default::default()
+        },
+    );
+    frame.submit().unwrap();
+
+    let pattern = block_on(pattern_read).unwrap();
+    for (y, x) in [(0, 0), (5, 17), (31, 31)] {
+        let index = ((y * SIDE + x) * 4) as usize;
+        assert_eq!(
+            pattern.bytes[index..index + 4],
+            [x as u8, y as u8, 255, 255]
+        );
+    }
+    let count = block_on(count_read).unwrap();
+    assert_eq!(count.bytes, ((SIDE * SIDE) as f32).to_ne_bytes());
+}
+
+#[test]
+fn read_write_storage_textures_update_in_place() {
+    let device = device();
+    if !device.capabilities().read_write_storage_textures {
+        return;
+    }
+    let shader = device.create_shader(&COMPUTE).unwrap();
+    let double = device
+        .create_compute_pipeline(&ComputePipelineDesc {
+            label: None,
+            shader: &shader,
+            entry: "double",
+        })
+        .unwrap();
+    let canvas = texture(&device, TextureFormat::Rgba16Float, TextureUsage::STORAGE);
+    let texels: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|index| [half((index % 7) as f32), half(0.5), half(1.0), half(0.25)].concat())
+        .collect();
+
+    let mut frame = device.begin_frame_on_default_queue().unwrap();
+    frame
+        .write_texture(
+            &canvas,
+            TextureRegion::whole(&canvas),
+            &texels,
+            SIDE as usize * 8,
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let mut pass = frame.compute_pass().unwrap();
+        pass.set_pipeline(&double).unwrap();
+        pass.set_texture(4, &canvas).unwrap();
+        pass.dispatch([SIDE / 8, SIDE / 8, 1]).unwrap();
+    }
+    frame.submit().unwrap();
+
+    let expected: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|index| [half(((index % 7) * 4) as f32), half(2.), half(4.), half(1.)].concat())
+        .collect();
+    let data = block_on(device.read_texture(&canvas, TextureRegion::whole(&canvas))).unwrap();
+    assert_eq!(data.bytes, expected);
+}
+
+#[test]
+fn fragment_shaders_write_several_targets() {
+    let device = device();
+    let shader = device.create_shader(&TARGETS).unwrap();
+    let targets = [
+        ColorTarget {
+            format: TextureFormat::Rgba8Unorm,
+            blend: None,
+        },
+        ColorTarget {
+            format: TextureFormat::R32Float,
+            blend: None,
+        },
+    ];
+    let desc = RenderPipelineDesc {
+        label: None,
+        shader: &shader,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+        vertex_buffers: &[],
+        topology: Topology::TriangleList,
+        cull_mode: Default::default(),
+        front_face: Default::default(),
+        color_targets: &targets,
+        depth: None,
+        sample_count: 1,
+    };
+    let pipeline = device.create_render_pipeline(&desc).unwrap();
+    let color_only = device
+        .create_render_pipeline(&RenderPipelineDesc {
+            color_targets: &targets[..1],
+            ..desc
+        })
+        .unwrap();
+    let usage = TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED;
+    let color = texture(&device, TextureFormat::Rgba8Unorm, usage);
+    let column = texture(&device, TextureFormat::R32Float, usage);
+    let attachment = |texture| ColorAttachment {
+        texture,
+        resolve: None,
+        load: LoadOp::Clear([0.; 4]),
+        store: StoreOp::Store,
+    };
+
+    let mut frame = device.begin_frame_on_default_queue().unwrap();
+    {
+        let mut pass = frame
+            .render_pass(&RenderPassDesc {
+                color: &[attachment(&color), attachment(&column)],
+                depth: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            pass.set_pipeline(&color_only),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        pass.set_pipeline(&pipeline).unwrap();
+        pass.draw(0..3).unwrap();
+    }
+    let color_read = frame.read_texture(&color, TextureRegion::whole(&color));
+    let column_read = frame.read_texture(&column, TextureRegion::whole(&column));
+    frame.submit().unwrap();
+
+    let color = block_on(color_read).unwrap();
+    assert!(
+        color
+            .bytes
+            .chunks(4)
+            .all(|texel| texel == [64, 128, 191, 255])
+    );
+    let column = block_on(column_read).unwrap();
+    for (index, texel) in column.bytes.chunks(4).enumerate() {
+        let x = (index as u32 % SIDE) as f32 + 0.5;
+        assert_eq!(texel, x.to_ne_bytes(), "texel {index}");
+    }
+}
+
+#[test]
+fn reads_follow_submission() {
+    let device = device();
+    let target = texture(
+        &device,
+        TextureFormat::Rgba8Unorm,
+        TextureUsage::SAMPLED | TextureUsage::RENDER_TARGET,
+    );
+    let first = vec![7u8; (SIDE * SIDE * 4) as usize];
+    let second = vec![9u8; first.len()];
+
+    let mut frame = device.begin_frame_on_default_queue().unwrap();
+    frame
+        .write_texture(
+            &target,
+            TextureRegion::whole(&target),
+            &first,
+            SIDE as usize * 4,
+        )
+        .unwrap();
+    let mut in_frame = frame.read_texture(&target, TextureRegion::whole(&target));
+    frame
+        .write_texture(
+            &target,
+            TextureRegion::whole(&target),
+            &second,
+            SIDE as usize * 4,
+        )
+        .unwrap();
+    assert!((&mut in_frame).now_or_never().is_none());
+    frame.submit().unwrap();
+    assert_eq!(block_on(in_frame).unwrap().bytes, first);
+
+    let after = device.read_texture(&target, TextureRegion::whole(&target));
+    assert_eq!(block_on(after).unwrap().bytes, second);
+
+    let mut frame = device.begin_frame_on_default_queue().unwrap();
+    let dropped = frame.read_texture(&target, TextureRegion::whole(&target));
+    drop(frame);
+    assert!(matches!(block_on(dropped), Err(GpuError::Dropped)));
+
+    let outside = device.read_texture(
+        &target,
+        TextureRegion {
+            x: SIDE,
+            width: 1,
+            height: 1,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        outside.now_or_never(),
+        Some(Err(GpuError::InvalidArgument(_)))
+    ));
+}

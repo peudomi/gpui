@@ -169,8 +169,9 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   the headless renderer's textures.
 - A new `gpui_native_gpu` crate is a thin GPU layer over those handles for
   applications that render their own content (meshes with depth and MSAA,
-  painting). It offers devices, textures, buffers, samplers, render pipelines,
-  render passes, and blocking texture reads. Shaders are written once in WGSL;
+  painting). It offers devices, textures, buffers, samplers, render pipelines
+  with several color targets, compute pipelines with storage buffers and
+  storage textures, and blocking and asynchronous texture reads. Shaders are written once in WGSL;
   an application's build script translates them with naga and precompiles them
   (`metallib` with `xcrun` on macOS, DXBC with `fxc` on Windows), and release
   builds without precompiled shaders panic unless the `runtime_shaders`

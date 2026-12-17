@@ -1,3 +1,4 @@
+use crate::TextureFormat;
 use naga::{
     AddressSpace, ResourceBinding, ShaderStage, StorageAccess,
     valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
@@ -7,6 +8,8 @@ pub(crate) const VERTEX_BUFFER_TOP: u32 = 30;
 #[cfg(any(target_os = "windows", feature = "build"))]
 pub(crate) const SAMPLER_INDEX_SPACE: u8 = 7;
 pub(crate) const MAX_VERTEX_BUFFERS: u32 = 8;
+pub(crate) const MAX_WORKGROUP_SIZE: [u32; 3] = [1024, 1024, 64];
+pub(crate) const MAX_WORKGROUP_INVOCATIONS: u32 = 1024;
 
 /// A WGSL program and, when it was precompiled, its binaries for this target.
 ///
@@ -46,9 +49,14 @@ impl ShaderSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BindingKind {
     Uniform,
-    Storage { writable: bool },
+    Storage {
+        writable: bool,
+    },
     Texture,
-    StorageTexture,
+    StorageTexture {
+        format: TextureFormat,
+        read_write: bool,
+    },
     Sampler,
 }
 
@@ -60,6 +68,7 @@ pub(crate) struct Binding {
     pub(crate) hlsl_register: u32,
     pub(crate) vertex: bool,
     pub(crate) fragment: bool,
+    pub(crate) compute: bool,
 }
 
 pub(crate) struct ParsedShader {
@@ -95,6 +104,41 @@ impl ParsedShader {
             .map(|point| point.stage)
     }
 
+    pub(crate) fn workgroup_size(&self, entry: &str) -> Result<[u32; 3], String> {
+        let point = self
+            .module
+            .entry_points
+            .iter()
+            .find(|point| point.name == entry && point.stage == ShaderStage::Compute)
+            .ok_or_else(|| format!("no compute entry point named {entry}"))?;
+        let size = point.workgroup_size;
+        if point.workgroup_size_overrides.is_some()
+            || size
+                .iter()
+                .zip(MAX_WORKGROUP_SIZE)
+                .any(|(size, max)| *size > max)
+            || size.iter().product::<u32>() > MAX_WORKGROUP_INVOCATIONS
+        {
+            return Err(format!(
+                "{entry}: @workgroup_size {size:?} must be constant, at most {MAX_WORKGROUP_SIZE:?} \
+                 and {MAX_WORKGROUP_INVOCATIONS} invocations"
+            ));
+        }
+        Ok(size)
+    }
+
+    pub(crate) fn uses_read_write_storage_textures(&self) -> bool {
+        self.bindings.iter().any(|binding| {
+            matches!(
+                binding.kind,
+                BindingKind::StorageTexture {
+                    read_write: true,
+                    ..
+                }
+            )
+        })
+    }
+
     #[cfg(any(target_os = "macos", target_os = "ios", feature = "build"))]
     pub(crate) fn to_msl(&self) -> Result<(String, Vec<(String, String)>), String> {
         use naga::back::msl;
@@ -107,7 +151,7 @@ impl ParsedShader {
                     buffer: Some(slot),
                     ..Default::default()
                 },
-                BindingKind::Texture | BindingKind::StorageTexture => msl::BindTarget {
+                BindingKind::Texture | BindingKind::StorageTexture { .. } => msl::BindTarget {
                     texture: Some(slot),
                     ..Default::default()
                 },
@@ -284,9 +328,27 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
             AddressSpace::Handle => match module.types[global.ty].inner {
                 naga::TypeInner::Sampler { .. } => BindingKind::Sampler,
                 naga::TypeInner::Image {
+                    class: naga::ImageClass::Storage { format, access },
+                    dim: naga::ImageDimension::D2,
+                    arrayed: false,
+                } => BindingKind::StorageTexture {
+                    format: storage_format(format).ok_or_else(|| {
+                        format!(
+                            "{}: storage format {format:?} is not supported",
+                            global.name.as_deref().unwrap_or("binding")
+                        )
+                    })?,
+                    read_write: access.contains(StorageAccess::LOAD | StorageAccess::STORE),
+                },
+                naga::TypeInner::Image {
                     class: naga::ImageClass::Storage { .. },
                     ..
-                } => BindingKind::StorageTexture,
+                } => {
+                    return Err(format!(
+                        "{}: storage textures are 2D and not arrayed",
+                        global.name.as_deref().unwrap_or("binding")
+                    ));
+                }
                 naga::TypeInner::Image { .. } => BindingKind::Texture,
                 _ => return Err("unsupported handle binding".into()),
             },
@@ -308,6 +370,7 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
             hlsl_register: 0,
             vertex: used_by(ShaderStage::Vertex),
             fragment: used_by(ShaderStage::Fragment),
+            compute: used_by(ShaderStage::Compute),
         });
     }
     bindings.sort_by_key(|binding| binding.binding);
@@ -317,7 +380,7 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
     for binding in &mut bindings {
         let metal_class = match binding.kind {
             BindingKind::Uniform | BindingKind::Storage { .. } => 0,
-            BindingKind::Texture | BindingKind::StorageTexture => 1,
+            BindingKind::Texture | BindingKind::StorageTexture { .. } => 1,
             BindingKind::Sampler => 2,
         };
         binding.metal_slot = metal[metal_class];
@@ -325,7 +388,7 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
         let hlsl_class = match binding.kind {
             BindingKind::Uniform => 0,
             BindingKind::Texture | BindingKind::Storage { writable: false } => 1,
-            BindingKind::StorageTexture | BindingKind::Storage { writable: true } => 2,
+            BindingKind::StorageTexture { .. } | BindingKind::Storage { writable: true } => 2,
             BindingKind::Sampler => 3,
         };
         binding.hlsl_register = hlsl[hlsl_class];
@@ -338,6 +401,16 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
         ));
     }
     Ok(bindings)
+}
+
+fn storage_format(format: naga::StorageFormat) -> Option<TextureFormat> {
+    Some(match format {
+        naga::StorageFormat::Rgba8Unorm => TextureFormat::Rgba8Unorm,
+        naga::StorageFormat::R32Float => TextureFormat::R32Float,
+        naga::StorageFormat::Rgba16Float => TextureFormat::Rgba16Float,
+        naga::StorageFormat::Rgba32Float => TextureFormat::Rgba32Float,
+        _ => return None,
+    })
 }
 
 fn is_runtime_sized(module: &naga::Module, ty: naga::Handle<naga::Type>) -> bool {
@@ -394,6 +467,45 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.contains("@group(0)"), "{error}");
+    }
+
+    #[test]
+    fn reflects_compute_entries_and_storage_textures() {
+        let shader = ParsedShader::new(
+            "test",
+            "@group(0) @binding(0) var canvas: texture_storage_2d<rgba16float, read_write>;
+             @group(0) @binding(1) var mask: texture_storage_2d<r32float, write>;
+             @compute @workgroup_size(16, 16) fn blend(@builtin(global_invocation_id) id: vec3<u32>) {
+                 textureStore(canvas, id.xy, textureLoad(canvas, id.xy));
+                 textureStore(mask, id.xy, vec4<f32>(1.0));
+             }
+             @compute @workgroup_size(64, 32) fn too_big() {}",
+        )
+        .unwrap();
+        assert_eq!(shader.workgroup_size("blend").unwrap(), [16, 16, 1]);
+        assert!(shader.workgroup_size("too_big").is_err());
+        assert!(shader.workgroup_size("missing").is_err());
+        assert!(shader.uses_read_write_storage_textures());
+        let canvas = shader.binding(0).unwrap();
+        assert!(canvas.compute && !canvas.fragment);
+        assert_eq!(
+            canvas.kind,
+            BindingKind::StorageTexture {
+                format: TextureFormat::Rgba16Float,
+                read_write: true
+            }
+        );
+        assert_eq!((canvas.metal_slot, canvas.hlsl_register), (0, 0));
+        assert_eq!(shader.binding(1).unwrap().hlsl_register, 1);
+
+        let error = ParsedShader::new(
+            "test",
+            "@group(0) @binding(0) var output: texture_storage_2d<rg32float, write>;
+             @compute @workgroup_size(1) fn main() { textureStore(output, vec2<u32>(), vec4<f32>()); }",
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("not supported"), "{error}");
     }
 
     #[cfg(any(target_os = "windows", feature = "build"))]

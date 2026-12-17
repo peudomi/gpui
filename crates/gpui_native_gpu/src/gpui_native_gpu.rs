@@ -1,9 +1,10 @@
 //! A thin GPU layer on the native renderer of a GPUI window: Metal on macOS and iOS,
-//! Direct3D 11 on Windows. Applications render into [`Texture`]s on the window's queue
-//! during paint and show them with `Window::paint_shader`.
+//! Direct3D 11 on Windows. Applications render and compute into [`Texture`]s on the
+//! window's queue during paint and show them with `Window::paint_shader`.
 
 #[cfg(feature = "build")]
 pub mod build;
+mod read;
 #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 mod shader;
 mod types;
@@ -15,6 +16,7 @@ mod backend;
 #[path = "stub.rs"]
 mod backend;
 
+pub use read::ReadFuture;
 pub use shader::ShaderSource;
 pub use types::*;
 
@@ -113,6 +115,17 @@ impl GpuDevice {
         self.0.create_render_pipeline(desc).map(RenderPipeline)
     }
 
+    /// Creates a compute pipeline. Needs [`Capabilities::compute`].
+    pub fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> Result<ComputePipeline, GpuError> {
+        if !self.capabilities().compute {
+            return Err(GpuError::Unsupported("compute"));
+        }
+        self.0.create_compute_pipeline(desc).map(ComputePipeline)
+    }
+
     /// Starts recording work for `window`'s queue. Submit it during paint so the frame
     /// GPUI draws next sees the results.
     #[cfg(feature = "gpui")]
@@ -134,6 +147,15 @@ impl GpuDevice {
     ) -> Result<TextureData, GpuError> {
         region.validate(texture)?;
         self.0.read_texture_blocking(&texture.0, region)
+    }
+
+    /// Copies `region` to the CPU without waiting. The copy is submitted now on the queue
+    /// that last used `texture`, after the work already submitted there.
+    pub fn read_texture(&self, texture: &Texture, region: TextureRegion) -> ReadFuture {
+        match region.validate(texture) {
+            Ok(()) => self.0.read_texture(&texture.0, region),
+            Err(error) => ReadFuture::ready(Err(error)),
+        }
     }
 
     /// Changes when the device was lost and every resource must be created again.
@@ -200,6 +222,9 @@ pub struct Shader(backend::Shader);
 
 /// A render pipeline.
 pub struct RenderPipeline(backend::RenderPipeline);
+
+/// A compute pipeline.
+pub struct ComputePipeline(backend::ComputePipeline);
 
 /// Work recorded for one queue. Nothing runs until [`Self::submit`].
 pub struct Frame<'a>(backend::Frame<'a>);
@@ -288,6 +313,21 @@ impl Frame<'_> {
         self.0.render_pass(desc).map(RenderPass)
     }
 
+    /// Starts a compute pass. It ends when the returned pass is dropped.
+    pub fn compute_pass(&mut self) -> Result<ComputePass<'_>, GpuError> {
+        self.0.compute_pass().map(ComputePass)
+    }
+
+    /// Copies `region` to the CPU after the work recorded so far in this frame. The read
+    /// finishes after [`Self::submit`]; dropping the frame unsubmitted fails it with
+    /// [`GpuError::Dropped`].
+    pub fn read_texture(&mut self, texture: &Texture, region: TextureRegion) -> ReadFuture {
+        match region.validate(texture) {
+            Ok(()) => self.0.read_texture(&texture.0, region),
+            Err(error) => ReadFuture::ready(Err(error)),
+        }
+    }
+
     /// Commits the frame to its queue without waiting.
     pub fn submit(self) -> Result<(), GpuError> {
         self.0.submit()
@@ -344,5 +384,53 @@ impl RenderPass<'_> {
             return Ok(());
         }
         self.0.draw(vertices)
+    }
+}
+
+/// Dispatches of compute work.
+pub struct ComputePass<'a>(backend::ComputePass<'a>);
+
+impl ComputePass<'_> {
+    /// Selects the pipeline the following dispatches use.
+    pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) -> Result<(), GpuError> {
+        self.0.set_pipeline(&pipeline.0)
+    }
+
+    /// Binds a uniform or storage buffer to WGSL `@binding(binding)`, from `offset`.
+    pub fn set_buffer(
+        &mut self,
+        binding: u32,
+        buffer: &Buffer,
+        offset: u64,
+    ) -> Result<(), GpuError> {
+        self.0.set_buffer(binding, &buffer.0, offset)
+    }
+
+    /// Binds a sampled or storage texture to WGSL `@binding(binding)`.
+    pub fn set_texture(&mut self, binding: u32, texture: &Texture) -> Result<(), GpuError> {
+        self.0.set_texture(binding, &texture.0)
+    }
+
+    /// Binds a sampler to WGSL `@binding(binding)`.
+    pub fn set_sampler(&mut self, binding: u32, sampler: &Sampler) -> Result<(), GpuError> {
+        self.0.set_sampler(binding, &sampler.0)
+    }
+
+    /// Runs `groups` workgroups of the pipeline's `@workgroup_size`. Dispatches in one pass
+    /// run in order, each seeing the writes of the ones before.
+    pub fn dispatch(&mut self, groups: [u32; 3]) -> Result<(), GpuError> {
+        if groups.contains(&0) {
+            return Ok(());
+        }
+        if groups
+            .iter()
+            .any(|count| *count > types::MAX_DISPATCH_GROUPS)
+        {
+            return Err(GpuError::InvalidArgument(format!(
+                "{groups:?} workgroups exceed {} along an axis",
+                types::MAX_DISPATCH_GROUPS
+            )));
+        }
+        self.0.dispatch(groups)
     }
 }

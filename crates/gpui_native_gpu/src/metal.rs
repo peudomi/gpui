@@ -1,27 +1,30 @@
 use crate::{
     AddressMode, BlendFactor, BlendOp, BufferDesc, BufferUsage, Capabilities, CompareFunction,
-    CullMode, FilterMode, FrontFace, GpuError, Limits, LoadOp, RenderPassDesc, RenderPipelineDesc,
-    SamplerDesc, ShaderSource, StoreOp, TextureData, TextureDesc, TextureFormat, TextureRegion,
-    TextureUsage, Topology, VertexFormat, Viewport,
-    shader::{BindingKind, ParsedShader, VERTEX_BUFFER_TOP},
-    types::TextureInfo,
+    ComputePipelineDesc, CullMode, FilterMode, FrontFace, GpuError, Limits, LoadOp, ReadFuture,
+    RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderSource, StoreOp, TextureData,
+    TextureDesc, TextureFormat, TextureRegion, TextureUsage, Topology, VertexFormat, Viewport,
+    read::ReadCompleter,
+    shader::{Binding, BindingKind, ParsedShader, VERTEX_BUFFER_TOP},
+    types::{MAX_COLOR_ATTACHMENTS, MAX_DISPATCH_GROUPS, TextureInfo},
 };
+use block2::RcBlock;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
-    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompareFunction, MTLCullMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
-    MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType,
-    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResource, MTLResourceOptions, MTLSamplerAddressMode,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLSize,
-    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
-    MTLWinding,
+    MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompareFunction, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
+    MTLComputePipelineState, MTLCullMode, MTLDepthStencilDescriptor, MTLDepthStencilState,
+    MTLDevice, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPipelineOption,
+    MTLPixelFormat, MTLPrimitiveType, MTLReadWriteTextureTier, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource,
+    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+    MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLVertexDescriptor, MTLVertexFormat,
+    MTLVertexStepFunction, MTLViewport, MTLWinding,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     marker::PhantomData,
     ops::Range,
     ptr::{self, NonNull},
@@ -41,6 +44,97 @@ fn backend_error(context: &str) -> impl FnOnce() -> GpuError + '_ {
     move || GpuError::Backend(format!("Metal: {context} failed"))
 }
 
+fn command_status(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), GpuError> {
+    if buffer.status() != MTLCommandBufferStatus::Error {
+        return Ok(());
+    }
+    match buffer.error() {
+        Some(error) if error.code() == MTLCommandBufferError::DeviceRemoved.0 as isize => {
+            Err(GpuError::DeviceLost)
+        }
+        error => Err(GpuError::Backend(format!(
+            "Metal: a command buffer failed: {:?}",
+            error.map(|error| error.localizedDescription().to_string())
+        ))),
+    }
+}
+
+fn find_binding(
+    shader: Option<&ParsedShader>,
+    binding: u32,
+    accepts: impl Fn(BindingKind) -> bool,
+) -> Result<Binding, GpuError> {
+    let shader = shader.ok_or_else(|| {
+        GpuError::InvalidArgument("set a pipeline before binding resources".into())
+    })?;
+    let entry = shader.binding(binding).copied().ok_or_else(|| {
+        GpuError::InvalidArgument(format!("the shader has no @binding({binding})"))
+    })?;
+    if !accepts(entry.kind) {
+        return Err(GpuError::InvalidArgument(format!(
+            "@binding({binding}) is a {:?} binding",
+            entry.kind
+        )));
+    }
+    Ok(entry)
+}
+
+fn buffer_binding(
+    shader: Option<&ParsedShader>,
+    binding: u32,
+    buffer: &Buffer,
+    offset: u64,
+) -> Result<Binding, GpuError> {
+    let entry = find_binding(shader, binding, |kind| {
+        matches!(kind, BindingKind::Uniform | BindingKind::Storage { .. })
+    })?;
+    let usage = match entry.kind {
+        BindingKind::Uniform => BufferUsage::UNIFORM,
+        _ => BufferUsage::STORAGE,
+    };
+    if !buffer.usage.contains(usage) || offset >= buffer.size {
+        return Err(GpuError::InvalidArgument(format!(
+            "@binding({binding}) needs a {usage:?} buffer and an offset inside it"
+        )));
+    }
+    if entry.kind == BindingKind::Uniform && !offset.is_multiple_of(UNIFORM_OFFSET_ALIGNMENT) {
+        return Err(GpuError::InvalidArgument(format!(
+            "uniform offsets are multiples of {UNIFORM_OFFSET_ALIGNMENT}"
+        )));
+    }
+    Ok(entry)
+}
+
+fn texture_binding(
+    shader: Option<&ParsedShader>,
+    binding: u32,
+    texture: &Texture,
+) -> Result<Binding, GpuError> {
+    let entry = find_binding(shader, binding, |kind| {
+        matches!(
+            kind,
+            BindingKind::Texture | BindingKind::StorageTexture { .. }
+        )
+    })?;
+    let fits = match entry.kind {
+        BindingKind::StorageTexture { format, .. } => {
+            texture.desc.usage.contains(TextureUsage::STORAGE) && texture.desc.format == format
+        }
+        _ => {
+            texture.desc.usage.contains(TextureUsage::SAMPLED)
+                && texture.desc.sample_count == 1
+                && !texture.desc.format.is_depth()
+        }
+    };
+    if !fits {
+        return Err(GpuError::InvalidArgument(format!(
+            "@binding({binding}) is a {:?} binding, not for a {:?} texture with usage {:?}",
+            entry.kind, texture.desc.format, texture.desc.usage
+        )));
+    }
+    Ok(entry)
+}
+
 fn claim(last_queue: &RefCell<Option<MtlQueue>>, queue: &MtlQueue) -> Result<(), GpuError> {
     let mut last = last_queue.borrow_mut();
     match &*last {
@@ -57,6 +151,7 @@ struct DeviceInner {
     device: MtlDevice,
     default_queue: MtlQueue,
     memoryless: bool,
+    read_write_textures: bool,
 }
 
 pub(crate) struct Device(Rc<DeviceInner>);
@@ -78,10 +173,13 @@ impl Device {
             return Err(GpuError::DeviceMismatch);
         }
         let memoryless = !cfg!(target_abi = "sim") && device.supportsFamily(MTLGPUFamily::Apple2);
+        let read_write_textures =
+            device.readWriteTextureSupport() == MTLReadWriteTextureTier::Tier2;
         Ok(Self(Rc::new(DeviceInner {
             device,
             default_queue: queue,
             memoryless,
+            read_write_textures,
         })))
     }
 
@@ -90,14 +188,16 @@ impl Device {
             max_texture_dimension_2d: MAX_TEXTURE_DIMENSION,
             max_texture_array_layers: 2048,
             uniform_offset_alignment: UNIFORM_OFFSET_ALIGNMENT,
-            max_color_attachments: 4,
+            max_color_attachments: MAX_COLOR_ATTACHMENTS,
+            max_dispatch_groups: MAX_DISPATCH_GROUPS,
         }
     }
 
     pub(crate) fn capabilities(&self) -> Capabilities {
         Capabilities {
-            compute: false,
+            compute: true,
             transient_attachments: self.0.memoryless,
+            read_write_storage_textures: self.0.read_write_textures,
         }
     }
 
@@ -216,6 +316,9 @@ impl Device {
             message,
         };
         let parsed = ParsedShader::new(source.name, source.wgsl).map_err(shader_error)?;
+        if parsed.uses_read_write_storage_textures() && !self.0.read_write_textures {
+            return Err(GpuError::Unsupported("read-write storage textures"));
+        }
         let (msl, names) = parsed.to_msl().map_err(shader_error)?;
         let library = match source.binaries.first() {
             Some((_, metallib)) => {
@@ -340,6 +443,57 @@ impl Device {
                 FrontFace::Cw => MTLWinding::Clockwise,
             },
             vertex_buffers: desc.vertex_buffers.len() as u32,
+            attachments: Attachments {
+                colors: desc
+                    .color_targets
+                    .iter()
+                    .map(|target| target.format)
+                    .collect(),
+                depth: desc.depth.map(|depth| depth.format),
+                samples: desc.sample_count.max(1),
+            },
+        })))
+    }
+
+    pub(crate) fn create_compute_pipeline(
+        &self,
+        desc: &ComputePipelineDesc<'_>,
+    ) -> Result<ComputePipeline, GpuError> {
+        let shader = &desc.shader.0;
+        let pipeline_error = |message: String| GpuError::Shader {
+            name: shader.name.clone(),
+            message,
+        };
+        let workgroup = shader
+            .parsed
+            .workgroup_size(desc.entry)
+            .map_err(pipeline_error)?;
+        let function = shader.function(desc.entry, naga::ShaderStage::Compute)?;
+        let descriptor = MTLComputePipelineDescriptor::new();
+        if let Some(label) = desc.label {
+            descriptor.setLabel(Some(&NSString::from_str(label)));
+        }
+        descriptor.setComputeFunction(Some(&function));
+        let state = self
+            .0
+            .device
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &descriptor,
+                MTLPipelineOption::None,
+                None,
+            )
+            .map_err(|error| pipeline_error(error.localizedDescription().to_string()))?;
+        let invocations = workgroup.iter().product::<u32>() as usize;
+        if invocations > state.maxTotalThreadsPerThreadgroup() {
+            return Err(pipeline_error(format!(
+                "{invocations} invocations per workgroup exceed this device's {}",
+                state.maxTotalThreadsPerThreadgroup()
+            )));
+        }
+        Ok(ComputePipeline(Rc::new(ComputeInner {
+            state,
+            shader: shader.parsed.clone(),
+            workgroup,
         })))
     }
 
@@ -363,62 +517,36 @@ impl Device {
         Frame::new(self.0.default_queue.clone())
     }
 
+    fn queue_for(&self, texture: &Texture) -> MtlQueue {
+        texture
+            .last_queue
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.0.default_queue.clone())
+    }
+
+    pub(crate) fn read_texture(&self, texture: &Texture, region: TextureRegion) -> ReadFuture {
+        let read = || {
+            let mut frame = Frame::new(self.queue_for(texture))?;
+            let future = frame.read_texture(texture, region);
+            frame.submit()?;
+            Ok(future)
+        };
+        read().unwrap_or_else(|error| ReadFuture::ready(Err(error)))
+    }
+
     pub(crate) fn read_texture_blocking(
         &self,
         texture: &Texture,
         region: TextureRegion,
     ) -> Result<TextureData, GpuError> {
-        let bytes_per_texel = texture.desc.format.bytes_per_texel();
-        let row = region.width as usize * bytes_per_texel;
-        let length = row * region.height as usize;
-        let staging = self
-            .0
-            .device
-            .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
-            .ok_or_else(backend_error("creating a read buffer"))?;
-        let queue = texture
-            .last_queue
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| self.0.default_queue.clone());
-        let mut frame = Frame::new(queue)?;
-        frame.claim_texture(texture)?;
-        let blit = frame.blit()?;
-        // SAFETY: The region lies within the texture and the buffer holds `height` packed rows.
-        unsafe {
-            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-                &texture.raw,
-                region.layer as usize,
-                region.mip as usize,
-                origin(region),
-                size(region),
-                &staging,
-                0,
-                row,
-                length,
-            );
-        }
+        let mut frame = Frame::new(self.queue_for(texture))?;
+        let read = frame.encode_read(texture, region)?;
         let command_buffer = frame.finish()?;
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
-        if command_buffer.status() == MTLCommandBufferStatus::Error {
-            return Err(GpuError::Backend(format!(
-                "Metal: reading a texture failed: {:?}",
-                command_buffer
-                    .error()
-                    .map(|error| error.localizedDescription().to_string())
-            )));
-        }
-        // SAFETY: The copy finished and the shared buffer holds `length` bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(staging.contents().as_ptr().cast::<u8>(), length).to_vec()
-        };
-        Ok(TextureData {
-            width: region.width,
-            height: region.height,
-            format: texture.desc.format,
-            bytes,
-        })
+        command_status(&command_buffer)?;
+        Ok(read.data())
     }
 }
 
@@ -503,6 +631,13 @@ impl Shader {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct Attachments {
+    colors: Vec<TextureFormat>,
+    depth: Option<TextureFormat>,
+    samples: u32,
+}
+
 struct PipelineInner {
     state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     depth_state: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
@@ -511,15 +646,55 @@ struct PipelineInner {
     cull_mode: MTLCullMode,
     winding: MTLWinding,
     vertex_buffers: u32,
+    attachments: Attachments,
 }
 
 pub(crate) struct RenderPipeline(Rc<PipelineInner>);
+
+struct ComputeInner {
+    state: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    shader: Rc<ParsedShader>,
+    workgroup: [u32; 3],
+}
+
+pub(crate) struct ComputePipeline(Rc<ComputeInner>);
+
+struct PendingRead {
+    staging: MtlBuffer,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+}
+
+impl PendingRead {
+    fn data(&self) -> TextureData {
+        let length = self.width as usize * self.height as usize * self.format.bytes_per_texel();
+        // SAFETY: The copy into the shared buffer finished and it holds `length` packed bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.staging.contents().as_ptr().cast::<u8>(), length)
+                .to_vec()
+        };
+        TextureData {
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            bytes,
+        }
+    }
+}
 
 pub(crate) struct Frame<'a> {
     queue: MtlQueue,
     command_buffer: MtlCommandBuffer,
     blit: Option<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>>,
+    reads: Vec<(PendingRead, ReadCompleter)>,
     _device: PhantomData<&'a Device>,
+}
+
+impl Drop for Frame<'_> {
+    fn drop(&mut self) {
+        self.end_blit();
+    }
 }
 
 impl Frame<'_> {
@@ -531,6 +706,7 @@ impl Frame<'_> {
             queue,
             command_buffer,
             blit: None,
+            reads: Vec::new(),
             _device: PhantomData,
         })
     }
@@ -554,6 +730,67 @@ impl Frame<'_> {
         if let Some(blit) = self.blit.take() {
             blit.endEncoding();
         }
+    }
+
+    fn encode_read(
+        &mut self,
+        texture: &Texture,
+        region: TextureRegion,
+    ) -> Result<PendingRead, GpuError> {
+        self.claim_texture(texture)?;
+        let row = region.width as usize * texture.desc.format.bytes_per_texel();
+        let length = row * region.height as usize;
+        let staging = self
+            .command_buffer
+            .device()
+            .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(backend_error("creating a read buffer"))?;
+        let blit = self.blit()?;
+        // SAFETY: The region lies within the texture and the buffer holds `height` packed rows.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                &texture.raw,
+                region.layer as usize,
+                region.mip as usize,
+                origin(region),
+                size(region),
+                &staging,
+                0,
+                row,
+                length,
+            );
+        }
+        Ok(PendingRead {
+            staging,
+            width: region.width,
+            height: region.height,
+            format: texture.desc.format,
+        })
+    }
+
+    pub(crate) fn read_texture(&mut self, texture: &Texture, region: TextureRegion) -> ReadFuture {
+        match self.encode_read(texture, region) {
+            Ok(read) => {
+                let (future, completer) = ReadFuture::pending();
+                self.reads.push((read, completer));
+                future
+            }
+            Err(error) => ReadFuture::ready(Err(error)),
+        }
+    }
+
+    pub(crate) fn compute_pass(&mut self) -> Result<ComputePass<'_>, GpuError> {
+        self.end_blit();
+        let encoder = self
+            .command_buffer
+            .computeCommandEncoder()
+            .ok_or_else(backend_error("creating a compute encoder"))?;
+        Ok(ComputePass {
+            encoder,
+            queue: self.queue.clone(),
+            pipeline: None,
+            _frame: PhantomData,
+        })
     }
 
     fn finish(mut self) -> Result<MtlCommandBuffer, GpuError> {
@@ -737,16 +974,53 @@ impl Frame<'_> {
             .command_buffer
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or_else(backend_error("creating a render encoder"))?;
+        let samples = desc
+            .color
+            .first()
+            .map(|attachment| attachment.texture.sample_count())
+            .or(desc.depth.map(|depth| depth.texture.sample_count()))
+            .unwrap_or(1);
         Ok(RenderPass {
             encoder,
             queue: self.queue.clone(),
             pipeline: None,
+            attachments: Attachments {
+                colors: desc
+                    .color
+                    .iter()
+                    .map(|attachment| attachment.texture.format())
+                    .collect(),
+                depth: desc.depth.map(|depth| depth.texture.format()),
+                samples,
+            },
             _frame: PhantomData,
         })
     }
 
-    pub(crate) fn submit(self) -> Result<(), GpuError> {
-        self.finish()?.commit();
+    pub(crate) fn submit(mut self) -> Result<(), GpuError> {
+        let reads = std::mem::take(&mut self.reads);
+        let command_buffer = self.finish()?;
+        if !reads.is_empty() {
+            let reads = Cell::new(Some(reads));
+            let block = RcBlock::new(
+                move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    let Some(reads) = reads.take() else {
+                        return;
+                    };
+                    // SAFETY: Metal passes the command buffer that just completed.
+                    let status = command_status(unsafe { buffer.as_ref() });
+                    for (read, completer) in reads {
+                        completer.complete(status.clone().map(|()| read.data()));
+                    }
+                },
+            );
+            // SAFETY: Metal copies the block and calls it once, on any thread, after the
+            // buffer completes. Its captures are owned and the completers are thread-safe.
+            unsafe {
+                command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
+            }
+        }
+        command_buffer.commit();
         Ok(())
     }
 }
@@ -755,6 +1029,7 @@ pub(crate) struct RenderPass<'a> {
     encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
     queue: MtlQueue,
     pipeline: Option<Rc<PipelineInner>>,
+    attachments: Attachments,
     _frame: PhantomData<&'a mut ()>,
 }
 
@@ -765,28 +1040,17 @@ impl Drop for RenderPass<'_> {
 }
 
 impl RenderPass<'_> {
-    fn binding(
-        &self,
-        binding: u32,
-        accepts: impl Fn(BindingKind) -> bool,
-    ) -> Result<crate::shader::Binding, GpuError> {
-        let pipeline = self.pipeline.as_ref().ok_or_else(|| {
-            GpuError::InvalidArgument("set a pipeline before binding resources".into())
-        })?;
-        let entry = pipeline.shader.binding(binding).copied().ok_or_else(|| {
-            GpuError::InvalidArgument(format!("the shader has no @binding({binding})"))
-        })?;
-        if !accepts(entry.kind) {
-            return Err(GpuError::InvalidArgument(format!(
-                "@binding({binding}) is a {:?} binding",
-                entry.kind
-            )));
-        }
-        Ok(entry)
+    fn shader(&self) -> Option<&ParsedShader> {
+        self.pipeline.as_deref().map(|pipeline| &*pipeline.shader)
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: &RenderPipeline) -> Result<(), GpuError> {
         let inner = &pipeline.0;
+        if inner.attachments != self.attachments {
+            return Err(GpuError::InvalidArgument(
+                "the pipeline's color targets, depth and sample count differ from the pass".into(),
+            ));
+        }
         self.encoder.setRenderPipelineState(&inner.state);
         if let Some(depth_state) = &inner.depth_state {
             self.encoder.setDepthStencilState(Some(depth_state));
@@ -833,23 +1097,7 @@ impl RenderPass<'_> {
         buffer: &Buffer,
         offset: u64,
     ) -> Result<(), GpuError> {
-        let entry = self.binding(binding, |kind| {
-            matches!(kind, BindingKind::Uniform | BindingKind::Storage { .. })
-        })?;
-        let usage = match entry.kind {
-            BindingKind::Uniform => BufferUsage::UNIFORM,
-            _ => BufferUsage::STORAGE,
-        };
-        if !buffer.usage.contains(usage) || offset >= buffer.size {
-            return Err(GpuError::InvalidArgument(format!(
-                "@binding({binding}) needs a {usage:?} buffer and an offset inside it"
-            )));
-        }
-        if entry.kind == BindingKind::Uniform && !offset.is_multiple_of(UNIFORM_OFFSET_ALIGNMENT) {
-            return Err(GpuError::InvalidArgument(format!(
-                "uniform offsets are multiples of {UNIFORM_OFFSET_ALIGNMENT}"
-            )));
-        }
+        let entry = buffer_binding(self.shader(), binding, buffer, offset)?;
         claim(&buffer.last_queue, &self.queue)?;
         let index = entry.metal_slot as usize;
         // SAFETY: The slot comes from the shader's binding table and the offset lies within
@@ -874,18 +1122,7 @@ impl RenderPass<'_> {
     }
 
     pub(crate) fn set_texture(&mut self, binding: u32, texture: &Texture) -> Result<(), GpuError> {
-        let entry = self.binding(binding, |kind| {
-            matches!(kind, BindingKind::Texture | BindingKind::StorageTexture)
-        })?;
-        let usage = match entry.kind {
-            BindingKind::Texture => TextureUsage::SAMPLED,
-            _ => TextureUsage::STORAGE,
-        };
-        if !texture.desc.usage.contains(usage) {
-            return Err(GpuError::InvalidArgument(format!(
-                "@binding({binding}) needs a {usage:?} texture"
-            )));
-        }
+        let entry = texture_binding(self.shader(), binding, texture)?;
         claim(&texture.last_queue, &self.queue)?;
         let index = entry.metal_slot as usize;
         // SAFETY: The slot comes from the shader's binding table.
@@ -903,7 +1140,7 @@ impl RenderPass<'_> {
     }
 
     pub(crate) fn set_sampler(&mut self, binding: u32, sampler: &Sampler) -> Result<(), GpuError> {
-        let entry = self.binding(binding, |kind| kind == BindingKind::Sampler)?;
+        let entry = find_binding(self.shader(), binding, |kind| kind == BindingKind::Sampler)?;
         let index = entry.metal_slot as usize;
         // SAFETY: The slot comes from the shader's binding table.
         unsafe {
@@ -943,6 +1180,93 @@ impl RenderPass<'_> {
                 vertices.len(),
             );
         }
+        Ok(())
+    }
+}
+
+pub(crate) struct ComputePass<'a> {
+    encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    queue: MtlQueue,
+    pipeline: Option<Rc<ComputeInner>>,
+    _frame: PhantomData<&'a mut ()>,
+}
+
+impl Drop for ComputePass<'_> {
+    fn drop(&mut self) {
+        self.encoder.endEncoding();
+    }
+}
+
+impl ComputePass<'_> {
+    fn shader(&self) -> Option<&ParsedShader> {
+        self.pipeline.as_deref().map(|pipeline| &*pipeline.shader)
+    }
+
+    pub(crate) fn set_pipeline(&mut self, pipeline: &ComputePipeline) -> Result<(), GpuError> {
+        self.encoder.setComputePipelineState(&pipeline.0.state);
+        self.pipeline = Some(pipeline.0.clone());
+        Ok(())
+    }
+
+    pub(crate) fn set_buffer(
+        &mut self,
+        binding: u32,
+        buffer: &Buffer,
+        offset: u64,
+    ) -> Result<(), GpuError> {
+        let entry = buffer_binding(self.shader(), binding, buffer, offset)?;
+        claim(&buffer.last_queue, &self.queue)?;
+        if entry.compute {
+            // SAFETY: The slot comes from the shader's binding table and the offset lies within
+            // the buffer.
+            unsafe {
+                self.encoder.setBuffer_offset_atIndex(
+                    Some(&buffer.raw),
+                    offset as usize,
+                    entry.metal_slot as usize,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_texture(&mut self, binding: u32, texture: &Texture) -> Result<(), GpuError> {
+        let entry = texture_binding(self.shader(), binding, texture)?;
+        claim(&texture.last_queue, &self.queue)?;
+        if entry.compute {
+            // SAFETY: The slot comes from the shader's binding table.
+            unsafe {
+                self.encoder
+                    .setTexture_atIndex(Some(&texture.raw), entry.metal_slot as usize);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_sampler(&mut self, binding: u32, sampler: &Sampler) -> Result<(), GpuError> {
+        let entry = find_binding(self.shader(), binding, |kind| kind == BindingKind::Sampler)?;
+        if entry.compute {
+            // SAFETY: The slot comes from the shader's binding table.
+            unsafe {
+                self.encoder
+                    .setSamplerState_atIndex(Some(&sampler.raw), entry.metal_slot as usize);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dispatch(&mut self, groups: [u32; 3]) -> Result<(), GpuError> {
+        let pipeline = self
+            .pipeline
+            .as_ref()
+            .ok_or_else(|| GpuError::InvalidArgument("set a pipeline before dispatching".into()))?;
+        let size = |[width, height, depth]: [u32; 3]| MTLSize {
+            width: width as usize,
+            height: height as usize,
+            depth: depth as usize,
+        };
+        self.encoder
+            .dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(pipeline.workgroup));
         Ok(())
     }
 }

@@ -1,9 +1,17 @@
 # gpui_native_gpu
 
 A thin GPU layer on the native renderer of a GPUI window. Applications render
-into textures on the window's own device and queue, register them with
-`Texture::import`, and draw them with `Window::paint_shader`, without copying
-pixels through the CPU.
+and compute into textures on the window's own device and queue, register them
+with `Texture::import`, and draw them with `Window::paint_shader`, without
+copying pixels through the CPU.
+
+It covers render pipelines with several color targets, depth and 4x MSAA,
+compute pipelines with storage buffers and storage textures (read-write where
+`Capabilities::read_write_storage_textures` says so), and texture reads:
+`GpuDevice::read_texture_blocking`, and `ReadFuture`s from
+`GpuDevice::read_texture` and `Frame::read_texture` that finish when the GPU
+has copied the texels, even while no window draws. Read results keep the
+texture's format with packed rows, top to bottom.
 
 | Platform | Backend |
 | --- | --- |

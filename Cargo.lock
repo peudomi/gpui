@@ -3267,6 +3267,7 @@ dependencies = [
 name = "gpui_native_gpu_tests"
 version = "0.3.0"
 dependencies = [
+ "futures",
  "gpui",
  "gpui_native_gpu",
  "gpui_platform",

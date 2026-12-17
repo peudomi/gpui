@@ -23,6 +23,7 @@ gpui_native_gpu = { path = "../gpui_native_gpu" }
 gpui_native_gpu = { path = "../gpui_native_gpu", default-features = false, features = ["build"] }
 
 [dev-dependencies]
+futures.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
 
