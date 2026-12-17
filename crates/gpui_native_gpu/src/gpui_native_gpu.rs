@@ -8,6 +8,7 @@ mod read;
 #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 mod shader;
 mod types;
+mod viewport;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[path = "metal.rs"]
@@ -19,6 +20,7 @@ mod backend;
 pub use read::ReadFuture;
 pub use shader::ShaderSource;
 pub use types::*;
+pub use viewport::{ViewportTarget, ViewportTargetDesc};
 
 use std::ops::Range;
 

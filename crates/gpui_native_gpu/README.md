@@ -19,6 +19,17 @@ texture's format with packed rows, top to bottom.
 | Windows | Direct3D 11 (stub, returns `GpuError::Unsupported`) |
 | Others | stub |
 
+## Viewports
+
+`ViewportTarget` holds what a 3D viewport renders into: a 4x multisampled
+color and depth attachment, which take no memory where the device supports
+it, and the single-sample texture the window shows. Textures grow in steps of
+256 pixels, so resizing a window rarely recreates them; the image is the
+top-left `size()` pixels (`uv_scale()` for sampled coordinates).
+`render_pass` clears and sets the viewport, and `texture_id(window)`
+registers the shown texture again after `resize` recreated it, releasing the
+old registration. Each window needs its own target.
+
 ## Shaders
 
 Write each shader once in WGSL, using bind group 0 only. In the application's
