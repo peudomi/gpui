@@ -170,7 +170,7 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
 - A new `gpui_native_gpu` crate is a thin GPU layer over those handles for
   applications that render their own content (meshes with depth and MSAA,
   painting). It offers devices, textures, buffers, samplers, render pipelines
-  with several color targets, compute pipelines with storage buffers and
+  with several color targets and indexed draws, compute pipelines with storage buffers and
   storage textures, blocking and asynchronous texture reads, and
   `ViewportTarget`, the multisampled color, depth and shown textures of a 3D
   viewport, reallocated in 256-pixel steps on resize; where attachments take

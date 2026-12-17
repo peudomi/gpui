@@ -6,10 +6,10 @@ use gpui::{
 };
 use gpui_native_gpu::{
     AddressMode, BlendState, BufferDesc, BufferUsage, ColorAttachment, ColorTarget,
-    CompareFunction, DepthAttachment, DepthState, Extent, FilterMode, GpuDevice, GpuError, LoadOp,
-    RenderPassDesc, RenderPipeline, RenderPipelineDesc, SamplerDesc, StoreOp, Texture, TextureData,
-    TextureDesc, TextureFormat, TextureRegion, TextureUsage, Topology, VertexAttribute,
-    VertexBufferLayout, VertexFormat,
+    CompareFunction, DepthAttachment, DepthState, Extent, FilterMode, GpuDevice, GpuError,
+    IndexFormat, LoadOp, RenderPassDesc, RenderPipeline, RenderPipelineDesc, SamplerDesc, StoreOp,
+    Texture, TextureData, TextureDesc, TextureFormat, TextureRegion, TextureUsage, Topology,
+    VertexAttribute, VertexBufferLayout, VertexFormat,
 };
 use gpui_native_gpu_tests::{MESH, TEXTURED};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
@@ -554,5 +554,118 @@ fn imported_mipmapped_textures_show_the_level_a_shader_loads() {
                 "pixel {x},{y}"
             );
         }
+    }
+}
+
+#[test]
+fn indexed_draws_read_indices_from_an_offset_with_a_base_vertex() {
+    let device = device();
+    let pipeline = mesh_pipeline(&device, 1, false);
+    let mut bytes = Vec::new();
+    for ([left, right], color) in [
+        ([-1f32, 0.], [1f32, 0., 0., 1.]),
+        ([0., 1.], [0., 1., 0., 1.]),
+    ] {
+        for (x, y) in [(left, -1f32), (right, -1.), (left, 1.), (right, 1.)] {
+            for value in [x, y, 0.5].iter().chain(&color) {
+                bytes.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+    }
+    let vertices = device
+        .create_buffer(
+            &BufferDesc {
+                label: None,
+                size: bytes.len() as u64,
+                usage: BufferUsage::VERTEX,
+            },
+            Some(&bytes),
+        )
+        .unwrap();
+    let indices: Vec<u8> = [9u16, 9, 0, 1, 2, 2, 1, 3]
+        .iter()
+        .flat_map(|index| index.to_ne_bytes())
+        .collect();
+    let index_buffer = device
+        .create_buffer(
+            &BufferDesc {
+                label: None,
+                size: indices.len() as u64,
+                usage: BufferUsage::INDEX,
+            },
+            Some(&indices),
+        )
+        .unwrap();
+    let color = target(&device, TextureFormat::Rgba8Unorm, 1, false);
+    let mut frame = device.begin_frame_on_default_queue().unwrap();
+    {
+        let mut pass = frame
+            .render_pass(&RenderPassDesc {
+                color: &[ColorAttachment {
+                    texture: &color,
+                    resolve: None,
+                    load: LoadOp::Clear(CLEAR),
+                    store: StoreOp::Store,
+                }],
+                depth: None,
+            })
+            .unwrap();
+        pass.set_pipeline(&pipeline).unwrap();
+        pass.set_vertex_buffer(0, &vertices, 0).unwrap();
+        assert!(matches!(
+            pass.draw_indexed(0..6, 0),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            pass.set_index_buffer(&vertices, 4, IndexFormat::Uint16),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            pass.set_index_buffer(&index_buffer, 2, IndexFormat::Uint16),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        pass.set_index_buffer(&index_buffer, 4, IndexFormat::Uint16)
+            .unwrap();
+        assert!(matches!(
+            pass.draw_indexed(0..7, 0),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        pass.draw_indexed(0..6, 0).unwrap();
+        pass.draw_indexed(0..6, 4).unwrap();
+    }
+    frame.submit().unwrap();
+    let data = device
+        .read_texture_blocking(&color, TextureRegion::whole(&color))
+        .unwrap();
+    assert_eq!(pixel(&data, 4, SIDE / 2), [255, 0, 0, 255]);
+    assert_eq!(pixel(&data, SIDE - 4, SIDE / 2), [0, 255, 0, 255]);
+}
+
+#[test]
+fn texture_writes_accept_any_row_stride() {
+    let device = device();
+    let texture = target(&device, TextureFormat::Rgba8Unorm, 1, false);
+    let region = TextureRegion {
+        x: 2,
+        y: 1,
+        width: 5,
+        height: 3,
+        ..Default::default()
+    };
+    for stride in [20, 28, 22, 200] {
+        let data: Vec<u8> = (0..stride * 3)
+            .map(|index| (index * 7 + stride) as u8)
+            .collect();
+        let mut frame = device.begin_frame_on_default_queue().unwrap();
+        frame
+            .write_texture(&texture, region, &data[..stride * 2 + 20], stride)
+            .unwrap();
+        frame.submit().unwrap();
+        let read = device.read_texture_blocking(&texture, region).unwrap();
+        let expected: Vec<u8> = data
+            .chunks(stride)
+            .flat_map(|line| line[..20].to_vec())
+            .collect();
+        assert_eq!(read.bytes, expected, "stride {stride}");
     }
 }

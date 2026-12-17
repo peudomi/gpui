@@ -1,7 +1,7 @@
 use crate::{
-    BufferDesc, Capabilities, ComputePipelineDesc, GpuError, Limits, ReadFuture, RenderPassDesc,
-    RenderPipelineDesc, SamplerDesc, ShaderSource, TextureData, TextureDesc, TextureRegion,
-    Viewport,
+    BufferDesc, Capabilities, ComputePipelineDesc, GpuError, IndexFormat, Limits, ReadFuture,
+    RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderSource, TextureData, TextureDesc,
+    TextureRegion, Viewport,
     types::{MAX_COLOR_ATTACHMENTS, MAX_DISPATCH_GROUPS, TextureInfo},
 };
 use std::{marker::PhantomData, ops::Range, rc::Rc};
@@ -225,6 +225,19 @@ impl RenderPass<'_> {
     pub(crate) fn set_viewport(&mut self, _: Viewport) {}
 
     pub(crate) fn draw(&mut self, _: Range<u32>) -> Result<(), GpuError> {
+        unsupported()
+    }
+
+    pub(crate) fn set_index_buffer(
+        &mut self,
+        _: &Buffer,
+        _: u64,
+        _: IndexFormat,
+    ) -> Result<(), GpuError> {
+        unsupported()
+    }
+
+    pub(crate) fn draw_indexed(&mut self, _: Range<u32>, _: i32) -> Result<(), GpuError> {
         unsupported()
     }
 }

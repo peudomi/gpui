@@ -398,6 +398,29 @@ impl RenderPass<'_> {
         self.0.set_viewport(viewport)
     }
 
+    /// Binds the indices of [`Self::draw_indexed`], from `offset`, which must be a multiple of 4.
+    pub fn set_index_buffer(
+        &mut self,
+        buffer: &Buffer,
+        offset: u64,
+        format: IndexFormat,
+    ) -> Result<(), GpuError> {
+        if !offset.is_multiple_of(4) || offset >= buffer.0.size {
+            return Err(GpuError::InvalidArgument(format!(
+                "index buffer offset {offset} isn't a multiple of 4 inside the buffer"
+            )));
+        }
+        self.0.set_index_buffer(&buffer.0, offset, format)
+    }
+
+    /// Draws the bound `indices`, adding `base_vertex` to each before reading vertices.
+    pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32) -> Result<(), GpuError> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        self.0.draw_indexed(indices, base_vertex)
+    }
+
     /// Draws `vertices` with the current pipeline and bindings.
     pub fn draw(&mut self, vertices: Range<u32>) -> Result<(), GpuError> {
         if vertices.is_empty() {

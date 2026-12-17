@@ -1,8 +1,9 @@
 use crate::{
     AddressMode, BlendFactor, BlendOp, BufferDesc, BufferUsage, Capabilities, CompareFunction,
-    ComputePipelineDesc, CullMode, FilterMode, FrontFace, GpuError, Limits, LoadOp, ReadFuture,
-    RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderSource, StoreOp, TextureData,
-    TextureDesc, TextureFormat, TextureRegion, TextureUsage, Topology, VertexFormat, Viewport,
+    ComputePipelineDesc, CullMode, FilterMode, FrontFace, GpuError, IndexFormat, Limits, LoadOp,
+    ReadFuture, RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderSource, StoreOp,
+    TextureData, TextureDesc, TextureFormat, TextureRegion, TextureUsage, Topology, VertexFormat,
+    Viewport,
     read::ReadCompleter,
     shader::{Binding, BindingKind, ParsedShader, VERTEX_BUFFER_TOP},
     types::{MAX_COLOR_ATTACHMENTS, MAX_DISPATCH_GROUPS, TextureInfo},
@@ -15,7 +16,7 @@ use objc2_metal::{
     MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLCompareFunction, MTLComputeCommandEncoder, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLCullMode, MTLDepthStencilDescriptor, MTLDepthStencilState,
-    MTLDevice, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPipelineOption,
+    MTLDevice, MTLGPUFamily, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPipelineOption,
     MTLPixelFormat, MTLPrimitiveType, MTLReadWriteTextureTier, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource,
     MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
@@ -977,20 +978,43 @@ impl Frame<'_> {
         bytes_per_row: usize,
     ) -> Result<(), GpuError> {
         self.claim_texture(texture)?;
-        let row = region.width as usize * texture.desc.format.bytes_per_texel();
-        let mut packed = Vec::with_capacity(row * region.height as usize);
-        for line in data.chunks(bytes_per_row).take(region.height as usize) {
-            packed.extend_from_slice(&line[..row]);
-        }
-        let staging = self.staging(&packed)?;
+        let texel = texture.desc.format.bytes_per_texel();
+        let row = region.width as usize * texel;
+        let height = region.height as usize;
+        let (staging, source_row) = if bytes_per_row.is_multiple_of(texel)
+            && bytes_per_row - row <= row
+        {
+            let used = bytes_per_row * (height - 1) + row;
+            (self.staging(&data[..used])?, bytes_per_row)
+        } else {
+            let staging = self
+                .command_buffer
+                .device()
+                .newBufferWithLength_options(row * height, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(backend_error("creating a staging buffer"))?;
+            let contents = staging.contents().cast::<u8>();
+            for (index, line) in data.chunks(bytes_per_row).take(height).enumerate() {
+                // SAFETY: The buffer holds `height` packed rows of `row` bytes, and every line
+                // holds at least `row` bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        line.as_ptr(),
+                        contents.as_ptr().add(index * row),
+                        row,
+                    );
+                }
+            }
+            (staging, row)
+        };
         let blit = self.blit()?;
-        // SAFETY: The region lies within the texture and the staging buffer holds its packed rows.
+        // SAFETY: The region lies within the texture and the staging buffer holds its rows,
+        // `source_row` bytes apart.
         unsafe {
             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                 &staging,
                 0,
-                row,
-                packed.len(),
+                source_row,
+                source_row * height,
                 size(region),
                 &texture.raw,
                 region.layer as usize,
@@ -1118,6 +1142,7 @@ impl Frame<'_> {
             encoder,
             queue: self.queue.clone(),
             pipeline: None,
+            index_buffer: None,
             attachments: Attachments {
                 colors: desc
                     .color
@@ -1162,7 +1187,15 @@ pub(crate) struct RenderPass<'a> {
     queue: MtlQueue,
     pipeline: Option<Rc<PipelineInner>>,
     attachments: Attachments,
+    index_buffer: Option<IndexBinding>,
     _frame: PhantomData<&'a mut ()>,
+}
+
+struct IndexBinding {
+    buffer: MtlBuffer,
+    offset: u64,
+    format: IndexFormat,
+    count: u64,
 }
 
 impl Drop for RenderPass<'_> {
@@ -1297,6 +1330,67 @@ impl RenderPass<'_> {
             znear: viewport.min_depth as f64,
             zfar: viewport.max_depth as f64,
         });
+    }
+
+    pub(crate) fn set_index_buffer(
+        &mut self,
+        buffer: &Buffer,
+        offset: u64,
+        format: IndexFormat,
+    ) -> Result<(), GpuError> {
+        if !buffer.usage.contains(BufferUsage::INDEX) {
+            return Err(GpuError::InvalidArgument(
+                "index buffers need BufferUsage::INDEX".into(),
+            ));
+        }
+        claim(&buffer.last_queue, &self.queue)?;
+        self.index_buffer = Some(IndexBinding {
+            buffer: buffer.raw.clone(),
+            offset,
+            format,
+            count: (buffer.size - offset) / format.size(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn draw_indexed(
+        &mut self,
+        indices: Range<u32>,
+        base_vertex: i32,
+    ) -> Result<(), GpuError> {
+        let pipeline = self
+            .pipeline
+            .as_ref()
+            .ok_or_else(|| GpuError::InvalidArgument("set a pipeline before drawing".into()))?;
+        let index = self.index_buffer.as_ref().ok_or_else(|| {
+            GpuError::InvalidArgument("set an index buffer before an indexed draw".into())
+        })?;
+        if u64::from(indices.end) > index.count {
+            return Err(GpuError::InvalidArgument(format!(
+                "indices {indices:?} run past the {} in the index buffer",
+                index.count
+            )));
+        }
+        let index_type = match index.format {
+            IndexFormat::Uint16 => MTLIndexType::UInt16,
+            IndexFormat::Uint32 => MTLIndexType::UInt32,
+        };
+        // SAFETY: The index range lies within the bound buffer, whose offset is 4-byte aligned;
+        // Metal validates vertex reads against bound lengths.
+        unsafe {
+            self.encoder
+                .drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                    pipeline.primitive,
+                    indices.len(),
+                    index_type,
+                    &index.buffer,
+                    (index.offset + u64::from(indices.start) * index.format.size()) as usize,
+                    1,
+                    base_vertex as isize,
+                    0,
+                );
+        }
+        Ok(())
     }
 
     pub(crate) fn draw(&mut self, vertices: Range<u32>) -> Result<(), GpuError> {

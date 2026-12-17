@@ -203,6 +203,27 @@ bitflags::bitflags! {
         const UNIFORM = 1 << 1;
         /// A storage buffer.
         const STORAGE = 1 << 2;
+        /// Indices of an indexed draw.
+        const INDEX = 1 << 3;
+    }
+}
+
+/// The type of each index in an index buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndexFormat {
+    /// 16-bit unsigned indices.
+    Uint16,
+    /// 32-bit unsigned indices.
+    Uint32,
+}
+
+impl IndexFormat {
+    /// Bytes per index.
+    pub fn size(self) -> u64 {
+        match self {
+            Self::Uint16 => 2,
+            Self::Uint32 => 4,
+        }
     }
 }
 
