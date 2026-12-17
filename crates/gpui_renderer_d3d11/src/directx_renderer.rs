@@ -650,6 +650,7 @@ impl D3D11Renderer {
             })?;
         }
         self.discard_depth_buffer();
+        self.shader_quads.release_removed_textures();
         Ok(())
     }
 

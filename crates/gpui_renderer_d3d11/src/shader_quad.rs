@@ -2,8 +2,8 @@ use std::{ffi::CString, mem, ptr, slice, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
-    Bounds, DevicePixels, MAX_SHADER_PARAMS, MAX_SHADER_TEXTURES, PaintShader, PlatformTextures,
-    Size, TextureFormat, TextureId,
+    Bounds, DevicePixels, ExternalTexture, GpuContext, MAX_SHADER_PARAMS, MAX_SHADER_TEXTURES,
+    PaintShader, PlatformTextures, Size, TextureFormat, TextureId,
 };
 use gpui_shader::{ShaderModule, ShaderQuadInstance, hlsl};
 use gpui_util::collections::FxHashMap;
@@ -17,11 +17,12 @@ use windows::{
         },
         Direct3D11::*,
         Dxgi::Common::{
-            DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM,
-            DXGI_SAMPLE_DESC,
+            DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
         },
     },
-    core::PCSTR,
+    core::{Interface, PCSTR},
 };
 
 const MAX_TEXTURE_DIMENSION: i32 = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32;
@@ -32,16 +33,16 @@ pub(crate) struct DirectXTextures(Mutex<TexturesState>);
 struct TexturesState {
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
-    next_id: u64,
     generation: u64,
     textures: FxHashMap<TextureId, Texture>,
+    pending_removals: Vec<TextureId>,
 }
 
 struct Texture {
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
     size: Size<DevicePixels>,
-    format: TextureFormat,
+    format: Option<TextureFormat>,
 }
 
 impl DirectXTextures {
@@ -49,10 +50,18 @@ impl DirectXTextures {
         Self(Mutex::new(TexturesState {
             device: device.clone(),
             device_context: device_context.clone(),
-            next_id: 0,
             generation: 0,
             textures: FxHashMap::default(),
+            pending_removals: Vec::new(),
         }))
+    }
+
+    pub(crate) fn release_removed(&self) {
+        let mut state = self.0.lock();
+        let removals = mem::take(&mut state.pending_removals);
+        for id in removals {
+            state.textures.remove(&id);
+        }
     }
 
     fn handle_device_lost(&self, device: &ID3D11Device, device_context: &ID3D11DeviceContext) {
@@ -60,6 +69,7 @@ impl DirectXTextures {
         state.device = device.clone();
         state.device_context = device_context.clone();
         state.textures.clear();
+        state.pending_removals.clear();
         state.generation += 1;
     }
 
@@ -90,15 +100,14 @@ impl PlatformTextures for DirectXTextures {
             None,
         )
         .context("allocating shader texture")?;
-        let id = TextureId(state.next_id);
-        state.next_id += 1;
+        let id = TextureId::allocate();
         state.textures.insert(
             id,
             Texture {
                 texture,
                 view,
                 size,
-                format,
+                format: Some(format),
             },
         );
         Ok(id)
@@ -126,7 +135,10 @@ impl PlatformTextures for DirectXTextures {
             "update rect {rect:?} is outside texture of size {:?}",
             texture.size
         );
-        let row_len = rect.size.width.0 as usize * texture.format.bytes_per_pixel();
+        let format = texture
+            .format
+            .context("imported textures are written only by their owner")?;
+        let row_len = rect.size.width.0 as usize * format.bytes_per_pixel();
         let height = rect.size.height.0 as usize;
         if row_len == 0 || height == 0 {
             return Ok(());
@@ -165,13 +177,80 @@ impl PlatformTextures for DirectXTextures {
     }
 
     fn remove(&self, id: TextureId) {
-        self.0.lock().textures.remove(&id);
+        self.0.lock().pending_removals.push(id);
     }
 
     fn generation(&self) -> u64 {
         self.0.lock().generation
     }
+
+    fn gpu_context(&self) -> Option<GpuContext> {
+        Some(GpuContext::Direct3D11 {
+            device: self.0.lock().device.clone(),
+        })
+    }
+
+    fn import(&self, texture: ExternalTexture) -> Result<TextureId> {
+        let ExternalTexture::Direct3D11(texture) = texture else {
+            anyhow::bail!("only Direct3D 11 textures can be imported here");
+        };
+        let mut state = self.0.lock();
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `desc` is a valid out pointer for the texture's description.
+        let owner = unsafe {
+            texture.GetDesc(&mut desc);
+            texture.GetDevice()?
+        };
+        anyhow::ensure!(
+            owner.as_raw() == state.device.as_raw(),
+            "the texture belongs to another Direct3D 11 device"
+        );
+        anyhow::ensure!(desc.ArraySize == 1, "texture arrays can't be imported");
+        anyhow::ensure!(
+            desc.SampleDesc.Count == 1,
+            "multisampled textures can't be imported; resolve them first"
+        );
+        anyhow::ensure!(
+            desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0,
+            "imported textures need the shader resource bind flag"
+        );
+        anyhow::ensure!(
+            IMPORTABLE_FORMATS.contains(&desc.Format),
+            "format {:?} can't be imported",
+            desc.Format
+        );
+        let mut view = None;
+        // SAFETY: The texture lives on `state.device` and was created with a shader resource binding.
+        unsafe {
+            state
+                .device
+                .CreateShaderResourceView(&texture, None, Some(&mut view))?;
+        }
+        let id = TextureId::allocate();
+        state.textures.insert(
+            id,
+            Texture {
+                texture,
+                view: view.context("texture view missing")?,
+                size: Size {
+                    width: DevicePixels(desc.Width as i32),
+                    height: DevicePixels(desc.Height as i32),
+                },
+                format: None,
+            },
+        );
+        Ok(id)
+    }
 }
+
+const IMPORTABLE_FORMATS: [DXGI_FORMAT; 6] = [
+    DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R32_FLOAT,
+];
 
 fn dxgi_format(format: TextureFormat) -> DXGI_FORMAT {
     match format {
@@ -246,6 +325,10 @@ impl ShaderQuads {
             pipelines: FxHashMap::default(),
             reported_params: FxHashMap::default(),
         })
+    }
+
+    pub(crate) fn release_removed_textures(&self) {
+        self.textures.release_removed();
     }
 
     pub(crate) fn textures(&self) -> Option<Arc<dyn PlatformTextures>> {

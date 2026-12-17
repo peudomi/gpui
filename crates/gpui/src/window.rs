@@ -6535,7 +6535,8 @@ impl Window {
             .update(texture, rect, bytes, bytes_per_row)
     }
 
-    /// Releases a texture created with [`Self::create_texture`].
+    /// Releases a texture created with [`Self::create_texture`] or [`Self::import_texture`]
+    /// once the next frame is drawn, so a frame shown again before then still has it.
     pub fn drop_texture(&self, texture: crate::TextureId) {
         if let Some(textures) = self.platform_window.textures() {
             textures.remove(texture);
@@ -6547,6 +6548,17 @@ impl Window {
         self.platform_window
             .textures()
             .map(|textures| textures.generation())
+    }
+
+    /// The GPU device and queue this window renders with, if its renderer exposes them.
+    pub fn gpu_context(&self) -> Option<crate::GpuContext> {
+        self.platform_window.textures()?.gpu_context()
+    }
+
+    /// Registers a texture made on [`Self::gpu_context`]'s device so [`Self::paint_shader`]
+    /// can read it. The window holds a reference until [`Self::drop_texture`].
+    pub fn import_texture(&self, texture: crate::ExternalTexture) -> Result<crate::TextureId> {
+        self.platform_textures()?.import(texture)
     }
 
     fn platform_textures(&self) -> Result<Arc<dyn crate::PlatformTextures>> {

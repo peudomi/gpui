@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
-    Bounds, DevicePixels, MAX_SHADER_TEXTURES, PaintShader, PlatformTextures, Size, TextureFormat,
-    TextureId,
+    Bounds, DevicePixels, ExternalTexture, GpuContext, MAX_SHADER_TEXTURES, PaintShader,
+    PlatformTextures, Size, TextureFormat, TextureId,
 };
 use gpui_shader::{ShaderModule, ShaderQuadInstance, msl};
 use gpui_util::collections::FxHashMap;
@@ -9,30 +9,31 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCompileOptions, MTLDevice, MTLLibrary, MTLOrigin, MTLPixelFormat,
-    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage,
+    MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLDevice, MTLLibrary, MTLOrigin,
+    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource, MTLResourceOptions, MTLSize,
+    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 use parking_lot::Mutex;
 use std::{mem, ptr, sync::Arc};
 
 pub struct MetalTextures {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     state: Mutex<TexturesState>,
 }
 
 #[derive(Default)]
 struct TexturesState {
-    next_id: u64,
     textures: FxHashMap<TextureId, Texture>,
     pending_uploads: Vec<PendingUpload>,
+    pending_removals: Vec<TextureId>,
 }
 
 struct Texture {
     metal_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     size: Size<DevicePixels>,
-    format: TextureFormat,
+    format: Option<TextureFormat>,
 }
 
 struct PendingUpload {
@@ -48,10 +49,22 @@ unsafe impl Send for MetalTextures {}
 unsafe impl Sync for MetalTextures {}
 
 impl MetalTextures {
-    pub fn new(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Self {
+    pub fn new(
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    ) -> Self {
         Self {
             device,
+            queue,
             state: Mutex::default(),
+        }
+    }
+
+    pub fn release_removed(&self) {
+        let mut state = self.state.lock();
+        let removals = mem::take(&mut state.pending_removals);
+        for id in removals {
+            state.textures.remove(&id);
         }
     }
 
@@ -129,15 +142,13 @@ impl PlatformTextures for MetalTextures {
             .newTextureWithDescriptor(&descriptor)
             .context("allocating shader texture")?;
 
-        let mut state = self.state.lock();
-        let id = TextureId(state.next_id);
-        state.next_id += 1;
-        state.textures.insert(
+        let id = TextureId::allocate();
+        self.state.lock().textures.insert(
             id,
             Texture {
                 metal_texture,
                 size,
-                format,
+                format: Some(format),
             },
         );
         Ok(id)
@@ -166,9 +177,12 @@ impl PlatformTextures for MetalTextures {
                 "update rect {rect:?} is outside texture of size {:?}",
                 texture.size
             );
+            let format = texture
+                .format
+                .context("imported textures are written only by their owner")?;
             (
                 texture.metal_texture.clone(),
-                rect.size.width.0 as usize * texture.format.bytes_per_pixel(),
+                rect.size.width.0 as usize * format.bytes_per_pixel(),
             )
         };
         let height = rect.size.height.0 as usize;
@@ -212,13 +226,90 @@ impl PlatformTextures for MetalTextures {
     }
 
     fn remove(&self, id: TextureId) {
-        self.state.lock().textures.remove(&id);
+        self.state.lock().pending_removals.push(id);
     }
 
     fn generation(&self) -> u64 {
         0
     }
+
+    fn gpu_context(&self) -> Option<GpuContext> {
+        Some(GpuContext::Metal {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+        })
+    }
+
+    fn import(&self, texture: ExternalTexture) -> Result<TextureId> {
+        let ExternalTexture::Metal(metal_texture) = texture else {
+            anyhow::bail!("only Metal textures can be imported here");
+        };
+        check_importable(&metal_texture, &self.device)?;
+        let size = Size {
+            width: DevicePixels(metal_texture.width() as i32),
+            height: DevicePixels(metal_texture.height() as i32),
+        };
+        let id = TextureId::allocate();
+        self.state.lock().textures.insert(
+            id,
+            Texture {
+                metal_texture,
+                size,
+                format: None,
+            },
+        );
+        Ok(id)
+    }
 }
+
+fn check_importable(
+    texture: &ProtocolObject<dyn MTLTexture>,
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Result<()> {
+    anyhow::ensure!(
+        ptr::eq(
+            ptr::from_ref(&*texture.device()).cast::<u8>(),
+            ptr::from_ref(device).cast::<u8>()
+        ),
+        "the texture belongs to another Metal device"
+    );
+    anyhow::ensure!(
+        texture.textureType() == MTLTextureType::Type2D,
+        "only 2D textures can be imported, not {:?}",
+        texture.textureType()
+    );
+    anyhow::ensure!(
+        texture.sampleCount() == 1,
+        "multisampled textures can't be imported; resolve them first"
+    );
+    anyhow::ensure!(
+        texture.usage().contains(MTLTextureUsage::ShaderRead),
+        "imported textures need ShaderRead usage"
+    );
+    anyhow::ensure!(
+        texture.storageMode() != MTLStorageMode::Memoryless,
+        "memoryless textures can't be imported"
+    );
+    anyhow::ensure!(
+        !texture.isFramebufferOnly(),
+        "framebuffer-only textures can't be imported"
+    );
+    let format = texture.pixelFormat();
+    anyhow::ensure!(
+        IMPORTABLE_FORMATS.contains(&format),
+        "pixel format {format:?} can't be imported"
+    );
+    Ok(())
+}
+
+const IMPORTABLE_FORMATS: [MTLPixelFormat; 6] = [
+    MTLPixelFormat::BGRA8Unorm,
+    MTLPixelFormat::RGBA8Unorm,
+    MTLPixelFormat::RGBA16Unorm,
+    MTLPixelFormat::RGBA16Float,
+    MTLPixelFormat::RGBA32Float,
+    MTLPixelFormat::R32Float,
+];
 
 fn pixel_format(format: TextureFormat) -> MTLPixelFormat {
     match format {
@@ -240,7 +331,10 @@ pub struct ShaderQuads {
 }
 
 impl ShaderQuads {
-    pub fn new(device: &Retained<ProtocolObject<dyn MTLDevice>>) -> Result<Self> {
+    pub fn new(
+        device: &Retained<ProtocolObject<dyn MTLDevice>>,
+        queue: &Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    ) -> Result<Self> {
         let descriptor = MTLTextureDescriptor::new();
         // SAFETY: A 1x1 texture is within every device's limits.
         unsafe {
@@ -270,7 +364,7 @@ impl ShaderQuads {
             );
         }
         Ok(Self {
-            textures: Arc::new(MetalTextures::new(device.clone())),
+            textures: Arc::new(MetalTextures::new(device.clone(), queue.clone())),
             pipelines: FxHashMap::default(),
             empty_texture,
             reported_params: FxHashMap::default(),
@@ -430,13 +524,26 @@ fn build_pipeline(
 
 #[cfg(test)]
 mod tests {
-    use crate::metal_renderer::{InstanceBufferPool, MetalRenderer};
+    use crate::metal_renderer::{InstanceBufferPool, MetalHeadlessRenderer, MetalRenderer};
     use gpui::{
-        Bounds, ContentMask, Corners, DevicePixels, PaintShader, PlatformTextures, Quad,
-        ScaledPixels, Scene, ShaderProgram, TextureFormat, point, rgb, size,
+        AppContext as _, Bounds, ContentMask, Context, Corners, DevicePixels, ExternalTexture,
+        GpuContext, HeadlessAppContext, IntoElement, NoopTextSystem, PaintShader,
+        PlatformHeadlessRenderer, PlatformTextures, Quad, Render, ScaledPixels, Scene,
+        ShaderProgram, Styled as _, TextureFormat, Window, canvas, point, px, rgb, size,
+    };
+    use objc2::{rc::Retained, runtime::ProtocolObject};
+    use objc2_metal::{
+        MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
+        MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLRegion, MTLRenderPassDescriptor, MTLSize,
+        MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+        MTLTextureUsage,
     };
     use parking_lot::Mutex;
-    use std::sync::Arc;
+    use std::{ptr::NonNull, sync::Arc};
+
+    type Device = Retained<ProtocolObject<dyn MTLDevice>>;
+    type Queue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
+    type MetalTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 
     const COPY: &str = "fn shade(input: ShadeInput) -> vec4<f32> {\n\
         return textureLoad(t0, vec2<i32>(input.local), 0);\n\
@@ -644,6 +751,307 @@ mod tests {
         assert!(
             red == 255 && green.abs_diff(128) <= 1 && blue.abs_diff(128) <= 1,
             "{red} {green} {blue}"
+        );
+    }
+
+    fn metal_context(textures: &dyn PlatformTextures) -> (Device, Queue) {
+        match textures.gpu_context() {
+            Some(GpuContext::Metal { device, queue }) => (device, queue),
+            other => panic!("expected a Metal context, got {other:?}"),
+        }
+    }
+
+    fn app_texture(
+        device: &Device,
+        side: usize,
+        format: MTLPixelFormat,
+        usage: MTLTextureUsage,
+        storage: MTLStorageMode,
+    ) -> MetalTexture {
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(side);
+            descriptor.setHeight(side);
+        }
+        descriptor.setPixelFormat(format);
+        descriptor.setUsage(usage);
+        descriptor.setStorageMode(storage);
+        device.newTextureWithDescriptor(&descriptor).unwrap()
+    }
+
+    fn clear_on_queue(queue: &Queue, texture: &MetalTexture, [red, green, blue, alpha]: [f64; 4]) {
+        let command_buffer = queue.commandBuffer().unwrap();
+        let pass = MTLRenderPassDescriptor::new();
+        let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(texture));
+        attachment.setLoadAction(MTLLoadAction::Clear);
+        attachment.setStoreAction(MTLStoreAction::Store);
+        attachment.setClearColor(MTLClearColor {
+            red,
+            green,
+            blue,
+            alpha,
+        });
+        command_buffer
+            .renderCommandEncoderWithDescriptor(&pass)
+            .unwrap()
+            .endEncoding();
+        command_buffer.commit();
+    }
+
+    fn full_scene(program: &ShaderProgram, side: f32, textures: &[gpui::TextureId]) -> Scene {
+        let mut scene = Scene::default();
+        scene.insert_primitive(shader(
+            program,
+            bounds(0., 0., side, side),
+            &color_params([0.; 4]),
+            textures,
+        ));
+        scene
+    }
+
+    #[test]
+    fn imported_texels_round_trip_exactly() {
+        let mut renderer = renderer();
+        let textures = renderer.textures().clone();
+        let (device, _) = metal_context(&*textures);
+        let texture = app_texture(
+            &device,
+            16,
+            MTLPixelFormat::RGBA8Unorm,
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Shared,
+        );
+        let mut bytes = Vec::new();
+        for index in 0..256u32 {
+            let value = index as u8;
+            bytes.extend_from_slice(&[value, 255 - value, value.wrapping_mul(7), 255]);
+        }
+        unsafe {
+            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
+                        width: 16,
+                        height: 16,
+                        depth: 1,
+                    },
+                },
+                0,
+                NonNull::new(bytes.as_mut_ptr()).unwrap().cast(),
+                64,
+            );
+        }
+        let id = textures.import(ExternalTexture::Metal(texture)).unwrap();
+
+        let program = ShaderProgram::new(COPY);
+        let image = render(&mut renderer, &mut full_scene(&program, 16., &[id]), 16);
+        for (index, pixel) in image.pixels().enumerate() {
+            let value = index as u8;
+            assert_eq!(
+                pixel.0,
+                [value, 255 - value, value.wrapping_mul(7), 255],
+                "texel {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_frame_sees_work_committed_to_the_queue_without_waiting() {
+        let mut renderer = renderer();
+        let textures = renderer.textures().clone();
+        let (device, queue) = metal_context(&*textures);
+        let texture = app_texture(
+            &device,
+            8,
+            MTLPixelFormat::RGBA8Unorm,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+            MTLStorageMode::Private,
+        );
+        clear_on_queue(&queue, &texture, [0., 1., 0., 1.]);
+        let id = textures.import(ExternalTexture::Metal(texture)).unwrap();
+
+        let program = ShaderProgram::new(COPY);
+        let image = render(&mut renderer, &mut full_scene(&program, 8., &[id]), 8);
+        assert!(image.pixels().all(|pixel| pixel.0 == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn rejects_textures_the_shader_quad_cannot_read() {
+        let renderer = renderer();
+        let textures = renderer.textures().clone();
+        let (device, _) = metal_context(&*textures);
+        let cases = [
+            (
+                MTLPixelFormat::RGBA8Unorm_sRGB,
+                MTLTextureUsage::ShaderRead,
+                "sRGB",
+            ),
+            (
+                MTLPixelFormat::Depth32Float,
+                MTLTextureUsage::ShaderRead,
+                "depth",
+            ),
+            (
+                MTLPixelFormat::RGBA8Unorm,
+                MTLTextureUsage::RenderTarget,
+                "write-only",
+            ),
+        ];
+        for (format, usage, label) in cases {
+            let texture = app_texture(&device, 4, format, usage, MTLStorageMode::Private);
+            assert!(
+                textures.import(ExternalTexture::Metal(texture)).is_err(),
+                "{label} texture was imported"
+            );
+        }
+
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(4);
+            descriptor.setHeight(4);
+        }
+        descriptor.setTextureType(MTLTextureType::Type2DMultisample);
+        unsafe { descriptor.setSampleCount(4) };
+        descriptor.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        let multisampled = device.newTextureWithDescriptor(&descriptor).unwrap();
+        assert!(
+            textures
+                .import(ExternalTexture::Metal(multisampled))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn imported_textures_reject_updates() {
+        let renderer = renderer();
+        let textures = renderer.textures().clone();
+        let (device, _) = metal_context(&*textures);
+        let texture = app_texture(
+            &device,
+            4,
+            MTLPixelFormat::BGRA8Unorm,
+            MTLTextureUsage::ShaderRead,
+            MTLStorageMode::Private,
+        );
+        let id = textures.import(ExternalTexture::Metal(texture)).unwrap();
+        let rect = Bounds::new(
+            point(DevicePixels(0), DevicePixels(0)),
+            size(DevicePixels(4), DevicePixels(4)),
+        );
+        assert!(textures.update(id, rect, &[0; 64], 16).is_err());
+    }
+
+    #[test]
+    fn removal_waits_for_the_next_frame() {
+        let mut renderer = renderer();
+        let textures = renderer.textures().clone();
+        let texture = textures
+            .create(
+                size(DevicePixels(4), DevicePixels(4)),
+                TextureFormat::Bgra8Unorm,
+            )
+            .unwrap();
+        textures
+            .update(
+                texture,
+                Bounds::new(
+                    point(DevicePixels(0), DevicePixels(0)),
+                    size(DevicePixels(4), DevicePixels(4)),
+                ),
+                &[255, 255, 255, 255].repeat(16),
+                16,
+            )
+            .unwrap();
+        let program = ShaderProgram::new(COPY);
+        textures.remove(texture);
+
+        let image = render(&mut renderer, &mut full_scene(&program, 4., &[texture]), 4);
+        assert!(image.pixels().all(|pixel| pixel.0 == [255, 255, 255, 255]));
+        let image = render(&mut renderer, &mut full_scene(&program, 4., &[texture]), 4);
+        assert!(image.pixels().all(|pixel| pixel.0 == [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn texture_ids_are_unique_across_renderers() {
+        let first = renderer();
+        let second = renderer();
+        let side = size(DevicePixels(1), DevicePixels(1));
+        let a = first
+            .textures()
+            .create(side, TextureFormat::Bgra8Unorm)
+            .unwrap();
+        let b = second
+            .textures()
+            .create(side, TextureFormat::Bgra8Unorm)
+            .unwrap();
+        assert_ne!(a, b);
+    }
+
+    struct ViewportView {
+        program: ShaderProgram,
+        texture: Option<gpui::TextureId>,
+    }
+
+    impl Render for ViewportView {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let texture = *self.texture.get_or_insert_with(|| {
+                let Some(GpuContext::Metal { device, queue }) = window.gpu_context() else {
+                    panic!("the test window exposes no Metal context");
+                };
+                let texture = app_texture(
+                    &device,
+                    64,
+                    MTLPixelFormat::RGBA8Unorm,
+                    MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget,
+                    MTLStorageMode::Private,
+                );
+                clear_on_queue(&queue, &texture, [0., 0., 1., 1.]);
+                window
+                    .import_texture(ExternalTexture::Metal(texture))
+                    .unwrap()
+            });
+            let program = self.program.clone();
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    window
+                        .paint_shader(bounds, &program, &color_params([0.; 4]), &[texture])
+                        .unwrap();
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[test]
+    fn window_paints_a_texture_drawn_on_its_queue_during_render() {
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(()),
+            || {
+                Ok(Some(
+                    Box::new(MetalHeadlessRenderer::new()?) as Box<dyn PlatformHeadlessRenderer>
+                ))
+            },
+        );
+        let window = cx
+            .open_window(size(px(8.), px(8.)), |_, cx| {
+                cx.new(|_| ViewportView {
+                    program: ShaderProgram::new(COPY),
+                    texture: None,
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        assert!(image.width() > 0);
+        assert!(
+            image.pixels().all(|pixel| pixel.0 == [0, 0, 255, 255]),
+            "{:?}",
+            image.get_pixel(0, 0)
         );
     }
 

@@ -425,7 +425,7 @@ impl MetalRenderer {
         let cache = ptr::NonNull::new(cache).context("retrieving CoreVideo Metal texture cache")?;
         // SAFETY: The successful create call transfers ownership of this non-null cache.
         let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
-        let shader_quads = ShaderQuads::new(&device)?;
+        let shader_quads = ShaderQuads::new(&device, &command_queue)?;
 
         Ok(Self {
             device,
@@ -614,6 +614,7 @@ impl MetalRenderer {
         unsafe {
             command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
         }
+        self.shader_quads.textures().release_removed();
 
         Ok(command_buffer)
     }
@@ -1842,6 +1843,10 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
+    }
+
+    fn textures(&self) -> Option<Arc<dyn gpui::PlatformTextures>> {
+        Some(self.renderer.textures().clone())
     }
 
     #[cfg(feature = "bench-support")]

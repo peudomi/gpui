@@ -16,9 +16,9 @@ struct TexturesState {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     color_format: wgpu::TextureFormat,
-    next_id: u64,
     generation: u64,
     textures: FxHashMap<TextureId, Texture>,
+    pending_removals: Vec<TextureId>,
 }
 
 struct Texture {
@@ -34,10 +34,18 @@ impl WgpuTextures {
             device: context.device.clone(),
             queue: context.queue.clone(),
             color_format: context.color_texture_format(),
-            next_id: 0,
             generation: 0,
             textures: FxHashMap::default(),
+            pending_removals: Vec::new(),
         }))
+    }
+
+    fn release_removed(&self) {
+        let mut state = self.0.lock();
+        let removals = mem::take(&mut state.pending_removals);
+        for id in removals {
+            state.textures.remove(&id);
+        }
     }
 
     pub fn handle_device_lost(&self, context: &WgpuContext) {
@@ -46,6 +54,7 @@ impl WgpuTextures {
         state.queue = context.queue.clone();
         state.color_format = context.color_texture_format();
         state.textures.clear();
+        state.pending_removals.clear();
         state.generation += 1;
     }
 
@@ -90,8 +99,7 @@ impl PlatformTextures for WgpuTextures {
             state.wgpu_format(format),
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let id = TextureId(state.next_id);
-        state.next_id += 1;
+        let id = TextureId::allocate();
         state.textures.insert(
             id,
             Texture {
@@ -182,7 +190,7 @@ impl PlatformTextures for WgpuTextures {
     }
 
     fn remove(&self, id: TextureId) {
-        self.0.lock().textures.remove(&id);
+        self.0.lock().pending_removals.push(id);
     }
 
     fn generation(&self) -> u64 {
@@ -313,6 +321,11 @@ impl ShaderQuads {
     }
 
     pub(crate) fn prepare(&mut self, shaders: &[PaintShader], viewport_size: Size<DevicePixels>) {
+        self.prepare_quads(shaders, viewport_size);
+        self.textures.release_removed();
+    }
+
+    fn prepare_quads(&mut self, shaders: &[PaintShader], viewport_size: Size<DevicePixels>) {
         self.prepared.clear();
         if shaders.is_empty() {
             return;

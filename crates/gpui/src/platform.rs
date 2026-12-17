@@ -1540,6 +1540,11 @@ pub trait PlatformHeadlessRenderer {
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 
+    /// Returns the application textures this renderer draws shader quads with.
+    fn textures(&self) -> Option<Arc<dyn crate::PlatformTextures>> {
+        None
+    }
+
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]
     /// when this renderer can't measure GPU work.

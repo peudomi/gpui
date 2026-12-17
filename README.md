@@ -157,6 +157,16 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   windows). wgpu devices request `TEXTURE_FORMAT_16BIT_NORM` when the adapter
   offers it, for `Rgba16Unorm` textures. The web backend still reports shader
   quads as unsupported.
+- Shader quads can read textures the application renders itself on the
+  window's GPU. `Window::gpu_context` returns the window's device and queue as
+  typed handles (`GpuContext::Metal` with the `MTLDevice` and the window's
+  `MTLCommandQueue`, `GpuContext::Direct3D11` with the `ID3D11Device`), and
+  `Window::import_texture` registers a texture made on that device
+  (`ExternalTexture`) as a `TextureId`; implemented on Metal and Direct3D 11,
+  not yet on wgpu or the web. `TextureId`s now come from one process-wide
+  counter, `drop_texture` releases a texture only after the next frame is
+  drawn, and `PlatformHeadlessRenderer::textures` connects test windows to
+  the headless renderer's textures.
 
 These changes are documented in detail, with code, rationale, and open
 questions, in [docs/fork](docs/fork/README.md).

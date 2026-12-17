@@ -1,9 +1,15 @@
 use crate::{Bounds, ContentMask, DevicePixels, DrawOrder, Primitive, ScaledPixels, Size};
 use anyhow::Result;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use objc2::{rc::Retained, runtime::ProtocolObject};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use objc2_metal::{MTLCommandQueue, MTLDevice, MTLTexture};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+#[cfg(target_os = "windows")]
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 
 /// The most textures one shader quad can read.
 pub const MAX_SHADER_TEXTURES: usize = 4;
@@ -43,9 +49,55 @@ impl ShaderProgram {
     }
 }
 
-/// A texture owned by the application and created with [`crate::Window::create_texture`].
+/// A texture created with [`crate::Window::create_texture`] or registered with
+/// [`crate::Window::import_texture`]. Ids are unique across all windows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId(pub u64);
+
+impl TextureId {
+    #[doc(hidden)]
+    pub fn allocate() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The GPU device and queue a window renders with, from [`crate::Window::gpu_context`].
+///
+/// Work committed to this queue during paint runs before the frame that paint produces.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum GpuContext {
+    /// The window's Metal device and command queue.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    Metal {
+        /// The device every window on this GPU shares.
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        /// This window's queue.
+        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    },
+    /// The Direct3D 11 device all windows share.
+    #[cfg(target_os = "windows")]
+    Direct3D11 {
+        /// The device. Its immediate context belongs to the renderer.
+        device: ID3D11Device,
+    },
+}
+
+/// A texture made on a window's [`GpuContext`] device, for [`crate::Window::import_texture`].
+///
+/// It must be a single-sample 2D texture the shader can read, in a format that is neither
+/// depth nor sRGB-encoded.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum ExternalTexture {
+    /// A Metal texture from the [`GpuContext::Metal`] device.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    Metal(Retained<ProtocolObject<dyn MTLTexture>>),
+    /// A Direct3D 11 texture from the [`GpuContext::Direct3D11`] device.
+    #[cfg(target_os = "windows")]
+    Direct3D11(ID3D11Texture2D),
+}
 
 /// Pixel layouts available to application textures.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -81,11 +133,23 @@ pub trait PlatformTextures {
         bytes_per_row: usize,
     ) -> Result<()>;
 
-    /// Releases a texture. Frames already submitted keep it alive until they finish.
+    /// Releases a texture after the next frame is drawn. Frames already submitted keep it
+    /// alive until they finish.
     fn remove(&self, id: TextureId);
 
     /// Changes whenever all textures were lost and must be created and uploaded again.
     fn generation(&self) -> u64;
+
+    /// The device and queue these textures live on.
+    fn gpu_context(&self) -> Option<GpuContext> {
+        None
+    }
+
+    /// Registers a texture made on [`Self::gpu_context`]'s device. Only its owner writes it.
+    fn import(&self, texture: ExternalTexture) -> Result<TextureId> {
+        drop(texture);
+        anyhow::bail!("this renderer can't import textures")
+    }
 }
 
 #[derive(Clone, Debug)]

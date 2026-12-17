@@ -88,6 +88,10 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
         self.renderer.sprite_atlas()
     }
 
+    fn textures(&self) -> Option<Arc<dyn gpui::PlatformTextures>> {
+        self.renderer.textures()
+    }
+
     #[cfg(feature = "bench-support")]
     fn take_gpu_stats(&mut self) -> Result<gpui::GpuStats> {
         let stats = self.gpu_frame_profiler.take_stats()?;

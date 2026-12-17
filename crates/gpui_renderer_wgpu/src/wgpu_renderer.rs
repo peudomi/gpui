@@ -2864,6 +2864,10 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         self.core.atlas.clone()
     }
 
+    fn textures(&self) -> Option<Arc<dyn gpui::PlatformTextures>> {
+        Some(self.textures.clone())
+    }
+
     #[cfg(feature = "bench-support")]
     fn take_gpu_stats(&mut self) -> anyhow::Result<gpui::GpuStats> {
         let Some(profiler) = &mut self.gpu_frame_profiler else {
