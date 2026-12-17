@@ -167,6 +167,17 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   counter, `drop_texture` releases a texture only after the next frame is
   drawn, and `PlatformHeadlessRenderer::textures` connects test windows to
   the headless renderer's textures.
+- A new `gpui_native_gpu` crate is a thin GPU layer over those handles for
+  applications that render their own content (meshes with depth and MSAA,
+  painting). It offers devices, textures, buffers, samplers, render pipelines,
+  render passes, and blocking texture reads. Shaders are written once in WGSL;
+  an application's build script translates them with naga and precompiles them
+  (`metallib` with `xcrun` on macOS, DXBC with `fxc` on Windows), and release
+  builds without precompiled shaders panic unless the `runtime_shaders`
+  feature is on. A resource is used only on the queue that first used it.
+  Implemented on Metal; Direct3D 11 and other platforms compile as stubs that
+  return `GpuError::Unsupported`. `gpui_native_gpu_tests` builds its shaders
+  the way an application does and tests the Metal backend.
 
 These changes are documented in detail, with code, rationale, and open
 questions, in [docs/fork](docs/fork/README.md).

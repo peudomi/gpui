@@ -1,0 +1,1014 @@
+use crate::{
+    AddressMode, BlendFactor, BlendOp, BufferDesc, BufferUsage, Capabilities, CompareFunction,
+    CullMode, FilterMode, FrontFace, GpuError, Limits, LoadOp, RenderPassDesc, RenderPipelineDesc,
+    SamplerDesc, ShaderSource, StoreOp, TextureData, TextureDesc, TextureFormat, TextureRegion,
+    TextureUsage, Topology, VertexFormat, Viewport,
+    shader::{BindingKind, ParsedShader, VERTEX_BUFFER_TOP},
+    types::TextureInfo,
+};
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLCompareFunction, MTLCullMode, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResource, MTLResourceOptions, MTLSamplerAddressMode,
+    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLSize,
+    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage, MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction, MTLViewport,
+    MTLWinding,
+};
+use std::{
+    cell::RefCell,
+    marker::PhantomData,
+    ops::Range,
+    ptr::{self, NonNull},
+    rc::Rc,
+};
+
+type MtlDevice = Retained<ProtocolObject<dyn MTLDevice>>;
+type MtlQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
+type MtlTexture = Retained<ProtocolObject<dyn MTLTexture>>;
+type MtlBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type MtlCommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+const MAX_TEXTURE_DIMENSION: u32 = 16384;
+const UNIFORM_OFFSET_ALIGNMENT: u64 = 256;
+
+fn backend_error(context: &str) -> impl FnOnce() -> GpuError + '_ {
+    move || GpuError::Backend(format!("Metal: {context} failed"))
+}
+
+fn claim(last_queue: &RefCell<Option<MtlQueue>>, queue: &MtlQueue) -> Result<(), GpuError> {
+    let mut last = last_queue.borrow_mut();
+    match &*last {
+        Some(last) if !ptr::eq(&**last, &**queue) => Err(GpuError::QueueMismatch),
+        Some(_) => Ok(()),
+        None => {
+            *last = Some(queue.clone());
+            Ok(())
+        }
+    }
+}
+
+struct DeviceInner {
+    device: MtlDevice,
+    default_queue: MtlQueue,
+    memoryless: bool,
+}
+
+pub(crate) struct Device(Rc<DeviceInner>);
+
+impl Device {
+    #[cfg(feature = "gpui")]
+    pub(crate) fn for_window(window: &gpui::Window) -> Result<Self, GpuError> {
+        match window.gpu_context() {
+            Some(gpui::GpuContext::Metal { device, queue }) => Self::from_raw(device, queue),
+            _ => Err(GpuError::NoContext),
+        }
+    }
+
+    pub(crate) fn from_raw(device: MtlDevice, queue: MtlQueue) -> Result<Self, GpuError> {
+        if !ptr::eq(
+            ptr::from_ref(&*queue.device()).cast::<u8>(),
+            ptr::from_ref(&*device).cast::<u8>(),
+        ) {
+            return Err(GpuError::DeviceMismatch);
+        }
+        let memoryless = !cfg!(target_abi = "sim") && device.supportsFamily(MTLGPUFamily::Apple2);
+        Ok(Self(Rc::new(DeviceInner {
+            device,
+            default_queue: queue,
+            memoryless,
+        })))
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        Limits {
+            max_texture_dimension_2d: MAX_TEXTURE_DIMENSION,
+            max_texture_array_layers: 2048,
+            uniform_offset_alignment: UNIFORM_OFFSET_ALIGNMENT,
+            max_color_attachments: 4,
+        }
+    }
+
+    pub(crate) fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            compute: false,
+            transient_attachments: self.0.memoryless,
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        0
+    }
+
+    pub(crate) fn create_texture(&self, desc: &TextureDesc<'_>) -> Result<Texture, GpuError> {
+        let descriptor = MTLTextureDescriptor::new();
+        let texture_type = match (desc.sample_count, desc.array_layers) {
+            (1, 1) => MTLTextureType::Type2D,
+            (1, _) => MTLTextureType::Type2DArray,
+            _ => MTLTextureType::Type2DMultisample,
+        };
+        descriptor.setTextureType(texture_type);
+        let mut usage = MTLTextureUsage::empty();
+        if desc.usage.contains(TextureUsage::SAMPLED) {
+            usage |= MTLTextureUsage::ShaderRead;
+        }
+        if desc.usage.contains(TextureUsage::RENDER_TARGET) {
+            usage |= MTLTextureUsage::RenderTarget;
+        }
+        if desc.usage.contains(TextureUsage::STORAGE) {
+            usage |= MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        }
+        descriptor.setUsage(usage);
+        descriptor.setPixelFormat(pixel_format(desc.format));
+        descriptor.setStorageMode(if desc.transient && self.0.memoryless {
+            MTLStorageMode::Memoryless
+        } else {
+            MTLStorageMode::Private
+        });
+        // SAFETY: `TextureDesc::validate` bounded every dimension, count and level by the limits.
+        unsafe {
+            descriptor.setWidth(desc.size.width as usize);
+            descriptor.setHeight(desc.size.height as usize);
+            descriptor.setMipmapLevelCount(desc.mip_levels as usize);
+            descriptor.setArrayLength(desc.array_layers as usize);
+            descriptor.setSampleCount(desc.sample_count as usize);
+        }
+        let raw = self
+            .0
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .ok_or_else(backend_error("creating a texture"))?;
+        if let Some(label) = desc.label {
+            raw.setLabel(Some(&NSString::from_str(label)));
+        }
+        Ok(Texture {
+            raw,
+            desc: TextureInfo::from(desc),
+            last_queue: RefCell::new(None),
+        })
+    }
+
+    pub(crate) fn create_buffer(
+        &self,
+        desc: &BufferDesc<'_>,
+        contents: Option<&[u8]>,
+    ) -> Result<Buffer, GpuError> {
+        let raw = self
+            .0
+            .device
+            .newBufferWithLength_options(desc.size as usize, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(backend_error("creating a buffer"))?;
+        // SAFETY: The shared buffer is `desc.size` bytes, no GPU work uses it yet, and the caller
+        // checked that `contents` fits.
+        unsafe {
+            let destination = raw.contents().as_ptr().cast::<u8>();
+            ptr::write_bytes(destination, 0, desc.size as usize);
+            if let Some(contents) = contents {
+                ptr::copy_nonoverlapping(contents.as_ptr(), destination, contents.len());
+            }
+        }
+        if let Some(label) = desc.label {
+            raw.setLabel(Some(&NSString::from_str(label)));
+        }
+        Ok(Buffer {
+            raw,
+            size: desc.size,
+            usage: desc.usage,
+            last_queue: RefCell::new(None),
+        })
+    }
+
+    pub(crate) fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, GpuError> {
+        let filter = |mode| match mode {
+            FilterMode::Nearest => MTLSamplerMinMagFilter::Nearest,
+            FilterMode::Linear => MTLSamplerMinMagFilter::Linear,
+        };
+        let address = match desc.address_mode {
+            AddressMode::ClampToEdge => MTLSamplerAddressMode::ClampToEdge,
+            AddressMode::Repeat => MTLSamplerAddressMode::Repeat,
+        };
+        let descriptor = MTLSamplerDescriptor::new();
+        descriptor.setMagFilter(filter(desc.mag_filter));
+        descriptor.setMinFilter(filter(desc.min_filter));
+        descriptor.setMipFilter(match desc.mip_filter {
+            None => MTLSamplerMipFilter::NotMipmapped,
+            Some(FilterMode::Nearest) => MTLSamplerMipFilter::Nearest,
+            Some(FilterMode::Linear) => MTLSamplerMipFilter::Linear,
+        });
+        descriptor.setSAddressMode(address);
+        descriptor.setTAddressMode(address);
+        let raw = self
+            .0
+            .device
+            .newSamplerStateWithDescriptor(&descriptor)
+            .ok_or_else(backend_error("creating a sampler"))?;
+        Ok(Sampler { raw })
+    }
+
+    pub(crate) fn create_shader(&self, source: &ShaderSource) -> Result<Shader, GpuError> {
+        let shader_error = |message: String| GpuError::Shader {
+            name: source.name.to_string(),
+            message,
+        };
+        let parsed = ParsedShader::new(source.name, source.wgsl).map_err(shader_error)?;
+        let (msl, names) = parsed.to_msl().map_err(shader_error)?;
+        let library = match source.binaries.first() {
+            Some((_, metallib)) => {
+                let data = dispatch2::DispatchData::from_static_bytes(metallib);
+                self.0
+                    .device
+                    .newLibraryWithData_error(&data)
+                    .map_err(|error| shader_error(error.localizedDescription().to_string()))?
+            }
+            None => compile_at_runtime(&self.0.device, source.name, &msl).map_err(shader_error)?,
+        };
+        Ok(Shader {
+            name: source.name.to_string(),
+            library,
+            parsed: Rc::new(parsed),
+            names,
+        })
+    }
+
+    pub(crate) fn create_render_pipeline(
+        &self,
+        desc: &RenderPipelineDesc<'_>,
+    ) -> Result<RenderPipeline, GpuError> {
+        let shader = &desc.shader.0;
+        let pipeline_error = |message: String| GpuError::Shader {
+            name: shader.name.clone(),
+            message,
+        };
+        let vertex = shader.function(desc.vertex_entry, naga::ShaderStage::Vertex)?;
+        let fragment = shader.function(desc.fragment_entry, naga::ShaderStage::Fragment)?;
+
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        if let Some(label) = desc.label {
+            descriptor.setLabel(Some(&NSString::from_str(label)));
+        }
+        descriptor.setVertexFunction(Some(&vertex));
+        descriptor.setFragmentFunction(Some(&fragment));
+        descriptor.setRasterSampleCount(desc.sample_count.max(1) as usize);
+
+        let vertex_descriptor = MTLVertexDescriptor::new();
+        for (slot, layout) in desc.vertex_buffers.iter().enumerate() {
+            let buffer_index = (VERTEX_BUFFER_TOP - slot as u32) as usize;
+            // SAFETY: Buffer indices stay within Metal's 31 slots and attribute locations
+            // within its 31 attributes, checked below.
+            unsafe {
+                let buffer_layout = vertex_descriptor
+                    .layouts()
+                    .objectAtIndexedSubscript(buffer_index);
+                buffer_layout.setStride(layout.stride as usize);
+                buffer_layout.setStepFunction(MTLVertexStepFunction::PerVertex);
+                for attribute in layout.attributes {
+                    if attribute.location > 30 {
+                        return Err(GpuError::InvalidArgument(format!(
+                            "vertex location {} is above 30",
+                            attribute.location
+                        )));
+                    }
+                    let entry = vertex_descriptor
+                        .attributes()
+                        .objectAtIndexedSubscript(attribute.location as usize);
+                    entry.setFormat(vertex_format(attribute.format));
+                    entry.setOffset(attribute.offset as usize);
+                    entry.setBufferIndex(buffer_index);
+                }
+            }
+        }
+        descriptor.setVertexDescriptor(Some(&vertex_descriptor));
+
+        for (index, target) in desc.color_targets.iter().enumerate() {
+            // SAFETY: The count of color targets was checked against `max_color_attachments`.
+            let attachment = unsafe {
+                descriptor
+                    .colorAttachments()
+                    .objectAtIndexedSubscript(index)
+            };
+            attachment.setPixelFormat(pixel_format(target.format));
+            if let Some(blend) = target.blend {
+                attachment.setBlendingEnabled(true);
+                attachment.setSourceRGBBlendFactor(blend_factor(blend.color.src));
+                attachment.setDestinationRGBBlendFactor(blend_factor(blend.color.dst));
+                attachment.setRgbBlendOperation(blend_op(blend.color.op));
+                attachment.setSourceAlphaBlendFactor(blend_factor(blend.alpha.src));
+                attachment.setDestinationAlphaBlendFactor(blend_factor(blend.alpha.dst));
+                attachment.setAlphaBlendOperation(blend_op(blend.alpha.op));
+            }
+        }
+        let depth_state = match desc.depth {
+            Some(depth) => {
+                descriptor.setDepthAttachmentPixelFormat(pixel_format(depth.format));
+                let depth_descriptor = MTLDepthStencilDescriptor::new();
+                depth_descriptor.setDepthCompareFunction(compare_function(depth.compare));
+                depth_descriptor.setDepthWriteEnabled(depth.write);
+                Some(
+                    self.0
+                        .device
+                        .newDepthStencilStateWithDescriptor(&depth_descriptor)
+                        .ok_or_else(backend_error("creating a depth state"))?,
+                )
+            }
+            None => None,
+        };
+        let state = self
+            .0
+            .device
+            .newRenderPipelineStateWithDescriptor_error(&descriptor)
+            .map_err(|error| pipeline_error(error.localizedDescription().to_string()))?;
+        Ok(RenderPipeline(Rc::new(PipelineInner {
+            state,
+            depth_state,
+            shader: shader.parsed.clone(),
+            primitive: match desc.topology {
+                Topology::TriangleList => MTLPrimitiveType::Triangle,
+                Topology::TriangleStrip => MTLPrimitiveType::TriangleStrip,
+            },
+            cull_mode: match desc.cull_mode {
+                CullMode::None => MTLCullMode::None,
+                CullMode::Front => MTLCullMode::Front,
+                CullMode::Back => MTLCullMode::Back,
+            },
+            winding: match desc.front_face {
+                FrontFace::Ccw => MTLWinding::CounterClockwise,
+                FrontFace::Cw => MTLWinding::Clockwise,
+            },
+            vertex_buffers: desc.vertex_buffers.len() as u32,
+        })))
+    }
+
+    #[cfg(feature = "gpui")]
+    pub(crate) fn begin_frame(&self, window: &gpui::Window) -> Result<Frame<'_>, GpuError> {
+        match window.gpu_context() {
+            Some(gpui::GpuContext::Metal { device, queue }) => {
+                if !ptr::eq(
+                    ptr::from_ref(&*device).cast::<u8>(),
+                    ptr::from_ref(&*self.0.device).cast::<u8>(),
+                ) {
+                    return Err(GpuError::DeviceMismatch);
+                }
+                Frame::new(queue)
+            }
+            _ => Err(GpuError::NoContext),
+        }
+    }
+
+    pub(crate) fn begin_default_frame(&self) -> Result<Frame<'_>, GpuError> {
+        Frame::new(self.0.default_queue.clone())
+    }
+
+    pub(crate) fn read_texture_blocking(
+        &self,
+        texture: &Texture,
+        region: TextureRegion,
+    ) -> Result<TextureData, GpuError> {
+        let bytes_per_texel = texture.desc.format.bytes_per_texel();
+        let row = region.width as usize * bytes_per_texel;
+        let length = row * region.height as usize;
+        let staging = self
+            .0
+            .device
+            .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(backend_error("creating a read buffer"))?;
+        let queue = texture
+            .last_queue
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.0.default_queue.clone());
+        let mut frame = Frame::new(queue)?;
+        frame.claim_texture(texture)?;
+        let blit = frame.blit()?;
+        // SAFETY: The region lies within the texture and the buffer holds `height` packed rows.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                &texture.raw,
+                region.layer as usize,
+                region.mip as usize,
+                origin(region),
+                size(region),
+                &staging,
+                0,
+                row,
+                length,
+            );
+        }
+        let command_buffer = frame.finish()?;
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        if command_buffer.status() == MTLCommandBufferStatus::Error {
+            return Err(GpuError::Backend(format!(
+                "Metal: reading a texture failed: {:?}",
+                command_buffer
+                    .error()
+                    .map(|error| error.localizedDescription().to_string())
+            )));
+        }
+        // SAFETY: The copy finished and the shared buffer holds `length` bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(staging.contents().as_ptr().cast::<u8>(), length).to_vec()
+        };
+        Ok(TextureData {
+            width: region.width,
+            height: region.height,
+            format: texture.desc.format,
+            bytes,
+        })
+    }
+}
+
+#[cfg(feature = "runtime_shaders")]
+fn compile_at_runtime(
+    device: &ProtocolObject<dyn MTLDevice>,
+    _name: &str,
+    msl: &str,
+) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+    let options = objc2_metal::MTLCompileOptions::new();
+    #[allow(deprecated)]
+    options.setFastMathEnabled(false);
+    device
+        .newLibraryWithSource_options_error(&NSString::from_str(msl), Some(&options))
+        .map_err(|error| error.localizedDescription().to_string())
+}
+
+#[cfg(not(feature = "runtime_shaders"))]
+fn compile_at_runtime(
+    _: &ProtocolObject<dyn MTLDevice>,
+    name: &str,
+    _: &str,
+) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+    panic!(
+        "shader {name} has no precompiled metallib: compile it with gpui_native_gpu::build \
+         or enable the runtime_shaders feature"
+    )
+}
+
+pub(crate) struct Texture {
+    raw: MtlTexture,
+    pub(crate) desc: TextureInfo,
+    last_queue: RefCell<Option<MtlQueue>>,
+}
+
+impl Texture {
+    #[cfg(feature = "gpui")]
+    pub(crate) fn external(&self) -> Result<gpui::ExternalTexture, GpuError> {
+        Ok(gpui::ExternalTexture::Metal(self.raw.clone()))
+    }
+}
+
+pub(crate) struct Buffer {
+    raw: MtlBuffer,
+    pub(crate) size: u64,
+    usage: BufferUsage,
+    last_queue: RefCell<Option<MtlQueue>>,
+}
+
+pub(crate) struct Sampler {
+    raw: Retained<ProtocolObject<dyn MTLSamplerState>>,
+}
+
+pub(crate) struct Shader {
+    name: String,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    parsed: Rc<ParsedShader>,
+    names: Vec<(String, String)>,
+}
+
+impl Shader {
+    fn function(
+        &self,
+        entry: &str,
+        stage: naga::ShaderStage,
+    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>, GpuError> {
+        let error = |message: String| GpuError::Shader {
+            name: self.name.clone(),
+            message,
+        };
+        if self.parsed.stage(entry) != Some(stage) {
+            return Err(error(format!("no {stage:?} entry point named {entry}")));
+        }
+        let (_, translated) = self
+            .names
+            .iter()
+            .find(|(name, _)| name == entry)
+            .ok_or_else(|| error(format!("entry point {entry} wasn't translated")))?;
+        self.library
+            .newFunctionWithName(&NSString::from_str(translated))
+            .ok_or_else(|| error(format!("the library has no function {translated}")))
+    }
+}
+
+struct PipelineInner {
+    state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    depth_state: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+    shader: Rc<ParsedShader>,
+    primitive: MTLPrimitiveType,
+    cull_mode: MTLCullMode,
+    winding: MTLWinding,
+    vertex_buffers: u32,
+}
+
+pub(crate) struct RenderPipeline(Rc<PipelineInner>);
+
+pub(crate) struct Frame<'a> {
+    queue: MtlQueue,
+    command_buffer: MtlCommandBuffer,
+    blit: Option<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>>,
+    _device: PhantomData<&'a Device>,
+}
+
+impl Frame<'_> {
+    fn new(queue: MtlQueue) -> Result<Self, GpuError> {
+        let command_buffer = queue
+            .commandBuffer()
+            .ok_or_else(backend_error("creating a command buffer"))?;
+        Ok(Self {
+            queue,
+            command_buffer,
+            blit: None,
+            _device: PhantomData,
+        })
+    }
+
+    fn claim_texture(&self, texture: &Texture) -> Result<(), GpuError> {
+        claim(&texture.last_queue, &self.queue)
+    }
+
+    fn blit(&mut self) -> Result<&ProtocolObject<dyn MTLBlitCommandEncoder>, GpuError> {
+        if self.blit.is_none() {
+            self.blit = Some(
+                self.command_buffer
+                    .blitCommandEncoder()
+                    .ok_or_else(backend_error("creating a blit encoder"))?,
+            );
+        }
+        Ok(self.blit.as_deref().expect("set above"))
+    }
+
+    fn end_blit(&mut self) {
+        if let Some(blit) = self.blit.take() {
+            blit.endEncoding();
+        }
+    }
+
+    fn finish(mut self) -> Result<MtlCommandBuffer, GpuError> {
+        self.end_blit();
+        Ok(self.command_buffer.clone())
+    }
+
+    fn staging(&self, data: &[u8]) -> Result<MtlBuffer, GpuError> {
+        let device = self.command_buffer.device();
+        // SAFETY: `data` is a live slice of `data.len()` bytes, which Metal copies.
+        unsafe {
+            device.newBufferWithBytes_length_options(
+                NonNull::new(data.as_ptr().cast_mut())
+                    .expect("slices are non-null")
+                    .cast(),
+                data.len(),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .ok_or_else(backend_error("creating a staging buffer"))
+    }
+
+    pub(crate) fn write_buffer(
+        &mut self,
+        buffer: &Buffer,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), GpuError> {
+        claim(&buffer.last_queue, &self.queue)?;
+        let staging = self.staging(data)?;
+        let blit = self.blit()?;
+        // SAFETY: The caller checked that `offset + data.len()` lies within the buffer.
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &staging,
+                0,
+                &buffer.raw,
+                offset as usize,
+                data.len(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_texture(
+        &mut self,
+        texture: &Texture,
+        region: TextureRegion,
+        data: &[u8],
+        bytes_per_row: usize,
+    ) -> Result<(), GpuError> {
+        self.claim_texture(texture)?;
+        let row = region.width as usize * texture.desc.format.bytes_per_texel();
+        let mut packed = Vec::with_capacity(row * region.height as usize);
+        for line in data.chunks(bytes_per_row).take(region.height as usize) {
+            packed.extend_from_slice(&line[..row]);
+        }
+        let staging = self.staging(&packed)?;
+        let blit = self.blit()?;
+        // SAFETY: The region lies within the texture and the staging buffer holds its packed rows.
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &staging,
+                0,
+                row,
+                packed.len(),
+                size(region),
+                &texture.raw,
+                region.layer as usize,
+                region.mip as usize,
+                origin(region),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_texture(
+        &mut self,
+        source: &Texture,
+        source_region: TextureRegion,
+        destination: &Texture,
+        destination_region: TextureRegion,
+    ) -> Result<(), GpuError> {
+        self.claim_texture(source)?;
+        self.claim_texture(destination)?;
+        let blit = self.blit()?;
+        // SAFETY: Both regions were checked against their textures and have the same size.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &source.raw,
+                source_region.layer as usize,
+                source_region.mip as usize,
+                origin(source_region),
+                size(source_region),
+                &destination.raw,
+                destination_region.layer as usize,
+                destination_region.mip as usize,
+                origin(destination_region),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn generate_mips(&mut self, texture: &Texture) -> Result<(), GpuError> {
+        if texture.desc.mip_levels == 1 {
+            return Ok(());
+        }
+        if !texture
+            .desc
+            .usage
+            .contains(TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED)
+            || texture.desc.format.is_depth()
+        {
+            return Err(GpuError::InvalidArgument(
+                "mips are generated for sampled color render targets".into(),
+            ));
+        }
+        self.claim_texture(texture)?;
+        self.blit()?.generateMipmapsForTexture(&texture.raw);
+        Ok(())
+    }
+
+    pub(crate) fn render_pass(
+        &mut self,
+        desc: &RenderPassDesc<'_>,
+    ) -> Result<RenderPass<'_>, GpuError> {
+        self.end_blit();
+        let pass = MTLRenderPassDescriptor::new();
+        for (index, attachment) in desc.color.iter().enumerate() {
+            let texture = &attachment.texture.0;
+            self.claim_texture(texture)?;
+            // SAFETY: The pass has at most `max_color_attachments` color attachments.
+            let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
+            color.setTexture(Some(&texture.raw));
+            match attachment.load {
+                LoadOp::Clear([red, green, blue, alpha]) => {
+                    color.setLoadAction(MTLLoadAction::Clear);
+                    color.setClearColor(MTLClearColor {
+                        red,
+                        green,
+                        blue,
+                        alpha,
+                    });
+                }
+                LoadOp::Load => color.setLoadAction(MTLLoadAction::Load),
+                LoadOp::DontCare => color.setLoadAction(MTLLoadAction::DontCare),
+            }
+            let store = match (attachment.resolve, attachment.store) {
+                (Some(resolve), store) => {
+                    self.claim_texture(&resolve.0)?;
+                    color.setResolveTexture(Some(&resolve.0.raw));
+                    match store {
+                        StoreOp::Store => MTLStoreAction::StoreAndMultisampleResolve,
+                        StoreOp::Discard => MTLStoreAction::MultisampleResolve,
+                    }
+                }
+                (None, StoreOp::Store) => MTLStoreAction::Store,
+                (None, StoreOp::Discard) => MTLStoreAction::DontCare,
+            };
+            color.setStoreAction(store);
+        }
+        if let Some(depth_attachment) = &desc.depth {
+            let texture = &depth_attachment.texture.0;
+            self.claim_texture(texture)?;
+            let depth = pass.depthAttachment();
+            depth.setTexture(Some(&texture.raw));
+            match depth_attachment.load {
+                LoadOp::Clear(value) => {
+                    depth.setLoadAction(MTLLoadAction::Clear);
+                    depth.setClearDepth(value as f64);
+                }
+                LoadOp::Load => depth.setLoadAction(MTLLoadAction::Load),
+                LoadOp::DontCare => depth.setLoadAction(MTLLoadAction::DontCare),
+            }
+            depth.setStoreAction(match depth_attachment.store {
+                StoreOp::Store => MTLStoreAction::Store,
+                StoreOp::Discard => MTLStoreAction::DontCare,
+            });
+        }
+        let encoder = self
+            .command_buffer
+            .renderCommandEncoderWithDescriptor(&pass)
+            .ok_or_else(backend_error("creating a render encoder"))?;
+        Ok(RenderPass {
+            encoder,
+            queue: self.queue.clone(),
+            pipeline: None,
+            _frame: PhantomData,
+        })
+    }
+
+    pub(crate) fn submit(self) -> Result<(), GpuError> {
+        self.finish()?.commit();
+        Ok(())
+    }
+}
+
+pub(crate) struct RenderPass<'a> {
+    encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+    queue: MtlQueue,
+    pipeline: Option<Rc<PipelineInner>>,
+    _frame: PhantomData<&'a mut ()>,
+}
+
+impl Drop for RenderPass<'_> {
+    fn drop(&mut self) {
+        self.encoder.endEncoding();
+    }
+}
+
+impl RenderPass<'_> {
+    fn binding(
+        &self,
+        binding: u32,
+        accepts: impl Fn(BindingKind) -> bool,
+    ) -> Result<crate::shader::Binding, GpuError> {
+        let pipeline = self.pipeline.as_ref().ok_or_else(|| {
+            GpuError::InvalidArgument("set a pipeline before binding resources".into())
+        })?;
+        let entry = pipeline.shader.binding(binding).copied().ok_or_else(|| {
+            GpuError::InvalidArgument(format!("the shader has no @binding({binding})"))
+        })?;
+        if !accepts(entry.kind) {
+            return Err(GpuError::InvalidArgument(format!(
+                "@binding({binding}) is a {:?} binding",
+                entry.kind
+            )));
+        }
+        Ok(entry)
+    }
+
+    pub(crate) fn set_pipeline(&mut self, pipeline: &RenderPipeline) -> Result<(), GpuError> {
+        let inner = &pipeline.0;
+        self.encoder.setRenderPipelineState(&inner.state);
+        if let Some(depth_state) = &inner.depth_state {
+            self.encoder.setDepthStencilState(Some(depth_state));
+        }
+        self.encoder.setCullMode(inner.cull_mode);
+        self.encoder.setFrontFacingWinding(inner.winding);
+        self.pipeline = Some(inner.clone());
+        Ok(())
+    }
+
+    pub(crate) fn set_vertex_buffer(
+        &mut self,
+        slot: u32,
+        buffer: &Buffer,
+        offset: u64,
+    ) -> Result<(), GpuError> {
+        let pipeline = self.pipeline.as_ref().ok_or_else(|| {
+            GpuError::InvalidArgument("set a pipeline before binding vertex buffers".into())
+        })?;
+        if slot >= pipeline.vertex_buffers
+            || !buffer.usage.contains(BufferUsage::VERTEX)
+            || offset >= buffer.size
+        {
+            return Err(GpuError::InvalidArgument(format!(
+                "vertex buffer slot {slot} or offset {offset} doesn't fit the pipeline and buffer"
+            )));
+        }
+        claim(&buffer.last_queue, &self.queue)?;
+        // SAFETY: The slot maps to a buffer index the pipeline's vertex descriptor declares,
+        // and the offset lies within the buffer.
+        unsafe {
+            self.encoder.setVertexBuffer_offset_atIndex(
+                Some(&buffer.raw),
+                offset as usize,
+                (VERTEX_BUFFER_TOP - slot) as usize,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_buffer(
+        &mut self,
+        binding: u32,
+        buffer: &Buffer,
+        offset: u64,
+    ) -> Result<(), GpuError> {
+        let entry = self.binding(binding, |kind| {
+            matches!(kind, BindingKind::Uniform | BindingKind::Storage { .. })
+        })?;
+        let usage = match entry.kind {
+            BindingKind::Uniform => BufferUsage::UNIFORM,
+            _ => BufferUsage::STORAGE,
+        };
+        if !buffer.usage.contains(usage) || offset >= buffer.size {
+            return Err(GpuError::InvalidArgument(format!(
+                "@binding({binding}) needs a {usage:?} buffer and an offset inside it"
+            )));
+        }
+        if entry.kind == BindingKind::Uniform && !offset.is_multiple_of(UNIFORM_OFFSET_ALIGNMENT) {
+            return Err(GpuError::InvalidArgument(format!(
+                "uniform offsets are multiples of {UNIFORM_OFFSET_ALIGNMENT}"
+            )));
+        }
+        claim(&buffer.last_queue, &self.queue)?;
+        let index = entry.metal_slot as usize;
+        // SAFETY: The slot comes from the shader's binding table and the offset lies within
+        // the buffer.
+        unsafe {
+            if entry.vertex {
+                self.encoder.setVertexBuffer_offset_atIndex(
+                    Some(&buffer.raw),
+                    offset as usize,
+                    index,
+                );
+            }
+            if entry.fragment {
+                self.encoder.setFragmentBuffer_offset_atIndex(
+                    Some(&buffer.raw),
+                    offset as usize,
+                    index,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_texture(&mut self, binding: u32, texture: &Texture) -> Result<(), GpuError> {
+        let entry = self.binding(binding, |kind| {
+            matches!(kind, BindingKind::Texture | BindingKind::StorageTexture)
+        })?;
+        let usage = match entry.kind {
+            BindingKind::Texture => TextureUsage::SAMPLED,
+            _ => TextureUsage::STORAGE,
+        };
+        if !texture.desc.usage.contains(usage) {
+            return Err(GpuError::InvalidArgument(format!(
+                "@binding({binding}) needs a {usage:?} texture"
+            )));
+        }
+        claim(&texture.last_queue, &self.queue)?;
+        let index = entry.metal_slot as usize;
+        // SAFETY: The slot comes from the shader's binding table.
+        unsafe {
+            if entry.vertex {
+                self.encoder
+                    .setVertexTexture_atIndex(Some(&texture.raw), index);
+            }
+            if entry.fragment {
+                self.encoder
+                    .setFragmentTexture_atIndex(Some(&texture.raw), index);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_sampler(&mut self, binding: u32, sampler: &Sampler) -> Result<(), GpuError> {
+        let entry = self.binding(binding, |kind| kind == BindingKind::Sampler)?;
+        let index = entry.metal_slot as usize;
+        // SAFETY: The slot comes from the shader's binding table.
+        unsafe {
+            if entry.vertex {
+                self.encoder
+                    .setVertexSamplerState_atIndex(Some(&sampler.raw), index);
+            }
+            if entry.fragment {
+                self.encoder
+                    .setFragmentSamplerState_atIndex(Some(&sampler.raw), index);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
+        self.encoder.setViewport(MTLViewport {
+            originX: viewport.x as f64,
+            originY: viewport.y as f64,
+            width: viewport.width as f64,
+            height: viewport.height as f64,
+            znear: viewport.min_depth as f64,
+            zfar: viewport.max_depth as f64,
+        });
+    }
+
+    pub(crate) fn draw(&mut self, vertices: Range<u32>) -> Result<(), GpuError> {
+        let pipeline = self
+            .pipeline
+            .as_ref()
+            .ok_or_else(|| GpuError::InvalidArgument("set a pipeline before drawing".into()))?;
+        // SAFETY: The pipeline is set; Metal validates buffer reads against bound lengths.
+        unsafe {
+            self.encoder.drawPrimitives_vertexStart_vertexCount(
+                pipeline.primitive,
+                vertices.start as usize,
+                vertices.len(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn origin(region: TextureRegion) -> MTLOrigin {
+    MTLOrigin {
+        x: region.x as usize,
+        y: region.y as usize,
+        z: 0,
+    }
+}
+
+fn size(region: TextureRegion) -> MTLSize {
+    MTLSize {
+        width: region.width as usize,
+        height: region.height as usize,
+        depth: 1,
+    }
+}
+
+fn pixel_format(format: TextureFormat) -> MTLPixelFormat {
+    match format {
+        TextureFormat::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
+        TextureFormat::Bgra8Unorm => MTLPixelFormat::BGRA8Unorm,
+        TextureFormat::R32Float => MTLPixelFormat::R32Float,
+        TextureFormat::Rgba16Float => MTLPixelFormat::RGBA16Float,
+        TextureFormat::Rgba32Float => MTLPixelFormat::RGBA32Float,
+        TextureFormat::Depth32Float => MTLPixelFormat::Depth32Float,
+    }
+}
+
+fn vertex_format(format: VertexFormat) -> MTLVertexFormat {
+    match format {
+        VertexFormat::Float32 => MTLVertexFormat::Float,
+        VertexFormat::Float32x2 => MTLVertexFormat::Float2,
+        VertexFormat::Float32x3 => MTLVertexFormat::Float3,
+        VertexFormat::Float32x4 => MTLVertexFormat::Float4,
+        VertexFormat::Uint32 => MTLVertexFormat::UInt,
+    }
+}
+
+fn blend_factor(factor: BlendFactor) -> MTLBlendFactor {
+    match factor {
+        BlendFactor::Zero => MTLBlendFactor::Zero,
+        BlendFactor::One => MTLBlendFactor::One,
+        BlendFactor::SrcAlpha => MTLBlendFactor::SourceAlpha,
+        BlendFactor::OneMinusSrcAlpha => MTLBlendFactor::OneMinusSourceAlpha,
+        BlendFactor::DstAlpha => MTLBlendFactor::DestinationAlpha,
+        BlendFactor::OneMinusDstAlpha => MTLBlendFactor::OneMinusDestinationAlpha,
+    }
+}
+
+fn blend_op(op: BlendOp) -> MTLBlendOperation {
+    match op {
+        BlendOp::Add => MTLBlendOperation::Add,
+        BlendOp::Subtract => MTLBlendOperation::Subtract,
+        BlendOp::Max => MTLBlendOperation::Max,
+    }
+}
+
+fn compare_function(compare: CompareFunction) -> MTLCompareFunction {
+    match compare {
+        CompareFunction::Always => MTLCompareFunction::Always,
+        CompareFunction::Less => MTLCompareFunction::Less,
+        CompareFunction::LessEqual => MTLCompareFunction::LessEqual,
+        CompareFunction::Greater => MTLCompareFunction::Greater,
+        CompareFunction::GreaterEqual => MTLCompareFunction::GreaterEqual,
+    }
+}

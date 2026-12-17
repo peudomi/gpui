@@ -5,6 +5,8 @@ members = [
     "crates/gpui",
     "crates/gpui_base",
     "crates/gpui_macros",
+    "crates/gpui_native_gpu",
+    "crates/gpui_native_gpu_tests",
     "crates/gpui_platform",
     "crates/gpui_platform_apple",
     "crates/gpui_platform_ios",

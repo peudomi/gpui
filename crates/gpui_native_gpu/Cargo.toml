@@ -1,0 +1,71 @@
+[package]
+name = "gpui_native_gpu"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+description = "A thin GPU layer on the native renderer of a GPUI window, for applications that render their own textures"
+repository.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/gpui_native_gpu.rs"
+doctest = false
+
+[features]
+default = ["gpui"]
+gpui = ["dep:gpui"]
+# Compiles WGSL at runtime when no precompiled shader binary was built.
+runtime_shaders = []
+# The functions an application's build script calls to precompile its shaders.
+build = ["naga/msl-out", "naga/hlsl-out"]
+
+[dependencies]
+gpui = { workspace = true, optional = true }
+naga = { workspace = true, features = ["wgsl-in"] }
+thiserror.workspace = true
+bitflags.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+dispatch2 = { workspace = true, features = ["block2"] }
+block2.workspace = true
+naga = { workspace = true, features = ["msl-out"] }
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSString", "NSError"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "dispatch2",
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDepthStencil",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTypes",
+    "MTLVertexDescriptor",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+naga = { workspace = true, features = ["hlsl-out"] }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

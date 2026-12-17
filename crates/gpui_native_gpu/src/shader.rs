@@ -1,0 +1,424 @@
+use naga::{
+    AddressSpace, ResourceBinding, ShaderStage, StorageAccess,
+    valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
+};
+
+pub(crate) const VERTEX_BUFFER_TOP: u32 = 30;
+#[cfg(any(target_os = "windows", feature = "build"))]
+pub(crate) const SAMPLER_INDEX_SPACE: u8 = 7;
+pub(crate) const MAX_VERTEX_BUFFERS: u32 = 8;
+
+/// A WGSL program and, when it was precompiled, its binaries for this target.
+///
+/// Build scripts produce these with [`crate::build::compile_shaders`]. A source without
+/// binaries is translated at runtime when the `runtime_shaders` feature is on.
+#[derive(Clone, Copy, Debug)]
+pub struct ShaderSource {
+    /// A name for error messages.
+    pub name: &'static str,
+    /// The WGSL source.
+    pub wgsl: &'static str,
+    /// Compiled code: one `("", metallib)` entry on Apple targets, one DXBC blob per entry
+    /// point on Windows. Empty when nothing was precompiled.
+    pub binaries: &'static [(&'static str, &'static [u8])],
+}
+
+impl ShaderSource {
+    /// A shader with precompiled binaries.
+    pub const fn new(
+        name: &'static str,
+        wgsl: &'static str,
+        binaries: &'static [(&'static str, &'static [u8])],
+    ) -> Self {
+        Self {
+            name,
+            wgsl,
+            binaries,
+        }
+    }
+
+    /// A shader compiled at runtime.
+    pub const fn runtime(name: &'static str, wgsl: &'static str) -> Self {
+        Self::new(name, wgsl, &[])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BindingKind {
+    Uniform,
+    Storage { writable: bool },
+    Texture,
+    StorageTexture,
+    Sampler,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Binding {
+    pub(crate) binding: u32,
+    pub(crate) kind: BindingKind,
+    pub(crate) metal_slot: u32,
+    pub(crate) hlsl_register: u32,
+    pub(crate) vertex: bool,
+    pub(crate) fragment: bool,
+}
+
+pub(crate) struct ParsedShader {
+    pub(crate) module: naga::Module,
+    pub(crate) info: ModuleInfo,
+    pub(crate) bindings: Vec<Binding>,
+}
+
+impl ParsedShader {
+    pub(crate) fn new(name: &str, wgsl: &str) -> Result<Self, String> {
+        let module = naga::front::wgsl::parse_str(wgsl)
+            .map_err(|error| error.emit_to_string_with_path(wgsl, name))?;
+        let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .map_err(|error| error.emit_to_string_with_path(wgsl, name))?;
+        let bindings = assign_bindings(&module, &info)?;
+        Ok(Self {
+            module,
+            info,
+            bindings,
+        })
+    }
+
+    pub(crate) fn binding(&self, binding: u32) -> Option<&Binding> {
+        self.bindings.iter().find(|entry| entry.binding == binding)
+    }
+
+    pub(crate) fn stage(&self, entry: &str) -> Option<ShaderStage> {
+        self.module
+            .entry_points
+            .iter()
+            .find(|point| point.name == entry)
+            .map(|point| point.stage)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", feature = "build"))]
+    pub(crate) fn to_msl(&self) -> Result<(String, Vec<(String, String)>), String> {
+        use naga::back::msl;
+
+        let mut resources = msl::BindingMap::new();
+        for binding in &self.bindings {
+            let slot = binding.metal_slot as u8;
+            let target = match binding.kind {
+                BindingKind::Uniform | BindingKind::Storage { .. } => msl::BindTarget {
+                    buffer: Some(slot),
+                    ..Default::default()
+                },
+                BindingKind::Texture | BindingKind::StorageTexture => msl::BindTarget {
+                    texture: Some(slot),
+                    ..Default::default()
+                },
+                BindingKind::Sampler => msl::BindTarget {
+                    sampler: Some(msl::BindSamplerTarget::Resource(slot)),
+                    ..Default::default()
+                },
+            };
+            resources.insert(resource(binding.binding), target);
+        }
+        let entry_resources = msl::EntryPointResources {
+            resources,
+            immediates_buffer: None,
+            sizes_buffer: None,
+        };
+        let options = msl::Options {
+            lang_version: (2, 4),
+            per_entry_point_map: self
+                .module
+                .entry_points
+                .iter()
+                .map(|point| (point.name.clone(), entry_resources.clone()))
+                .collect(),
+            fake_missing_bindings: false,
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
+        let pipeline_options = msl::PipelineOptions {
+            vertex_pulling_transform: false,
+            ..Default::default()
+        };
+        let (source, translation) =
+            msl::write_string(&self.module, &self.info, &options, &pipeline_options)
+                .map_err(|error| format!("translating to MSL: {error}"))?;
+        let names = self.entry_names(translation.entry_point_names)?;
+        Ok((source, names))
+    }
+
+    #[cfg(any(target_os = "windows", feature = "build"))]
+    pub(crate) fn to_hlsl(&self) -> Result<(String, Vec<(String, String)>), String> {
+        use naga::back::hlsl;
+
+        let mut binding_map = hlsl::BindingMap::new();
+        for binding in &self.bindings {
+            binding_map.insert(
+                resource(binding.binding),
+                hlsl::BindTarget {
+                    register: binding.hlsl_register,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut sampler_buffer_binding_map = hlsl::SamplerIndexBufferBindingMap::default();
+        sampler_buffer_binding_map.insert(
+            hlsl::SamplerIndexBufferKey { group: 0 },
+            hlsl::BindTarget {
+                space: SAMPLER_INDEX_SPACE,
+                register: 0,
+                ..Default::default()
+            },
+        );
+        let options = hlsl::Options {
+            shader_model: hlsl::ShaderModel::V5_0,
+            binding_map,
+            sampler_buffer_binding_map,
+            fake_missing_bindings: false,
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        };
+        let mut source = String::new();
+        let reflection = hlsl::Writer::new(&mut source, &options, &Default::default())
+            .write(&self.module, &self.info, None)
+            .map_err(|error| format!("translating to HLSL: {error}"))?;
+        let names = self.entry_names(reflection.entry_point_names)?;
+        Ok((bind_samplers_to_registers(&source)?, names))
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        feature = "build"
+    ))]
+    fn entry_names<E: std::fmt::Display>(
+        &self,
+        translated: Vec<Result<String, E>>,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.module
+            .entry_points
+            .iter()
+            .zip(translated)
+            .map(|(point, name)| {
+                name.map(|name| (point.name.clone(), name))
+                    .map_err(|error| format!("translating {}: {error}", point.name))
+            })
+            .collect()
+    }
+}
+
+#[cfg(any(target_os = "windows", feature = "build"))]
+fn bind_samplers_to_registers(hlsl: &str) -> Result<String, String> {
+    const HEAPS: [&str; 3] = [
+        "SamplerState nagaSamplerHeap[2048]: register(s0, space0);",
+        "SamplerComparisonState nagaComparisonSamplerHeap[2048]: register(s0, space1);",
+        "StructuredBuffer<uint> nagaGroup0SamplerIndexArray : register(t0, space7);",
+    ];
+    let mut output = String::with_capacity(hlsl.len());
+    for line in hlsl.lines() {
+        if HEAPS.contains(&line) {
+            continue;
+        }
+        let rewritten = [
+            ("SamplerState", "nagaSamplerHeap"),
+            ("SamplerComparisonState", "nagaComparisonSamplerHeap"),
+        ]
+        .into_iter()
+        .find_map(|(ty, heap)| {
+            let rest = line
+                .strip_prefix("static const ")?
+                .strip_prefix(ty)?
+                .strip_prefix(' ')?;
+            let (name, index) = rest.split_once(" = ")?;
+            let index = index
+                .strip_prefix(heap)?
+                .strip_prefix("[nagaGroup0SamplerIndexArray[")?
+                .strip_suffix("]];")?;
+            index.parse::<u32>().ok()?;
+            Some(format!("{ty} {name} : register(s{index});"))
+        });
+        match rewritten {
+            Some(line) => output.push_str(&line),
+            None if line.contains("nagaSamplerHeap")
+                || line.contains("nagaComparisonSamplerHeap")
+                || line.contains("nagaGroup0SamplerIndexArray") =>
+            {
+                return Err(format!("unexpected sampler heap use in HLSL: {line}"));
+            }
+            None => output.push_str(line),
+        }
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+fn resource(binding: u32) -> ResourceBinding {
+    ResourceBinding { group: 0, binding }
+}
+
+fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Binding>, String> {
+    let mut bindings = Vec::new();
+    for (handle, global) in module.global_variables.iter() {
+        let Some(resource) = &global.binding else {
+            continue;
+        };
+        if resource.group != 0 {
+            return Err(format!(
+                "{}: only @group(0) is supported",
+                global.name.as_deref().unwrap_or("binding")
+            ));
+        }
+        let kind = match global.space {
+            AddressSpace::Uniform => BindingKind::Uniform,
+            AddressSpace::Storage { access } => {
+                if is_runtime_sized(module, global.ty) {
+                    return Err(format!(
+                        "{}: runtime-sized arrays are not supported",
+                        global.name.as_deref().unwrap_or("binding")
+                    ));
+                }
+                BindingKind::Storage {
+                    writable: access.contains(StorageAccess::STORE),
+                }
+            }
+            AddressSpace::Handle => match module.types[global.ty].inner {
+                naga::TypeInner::Sampler { .. } => BindingKind::Sampler,
+                naga::TypeInner::Image {
+                    class: naga::ImageClass::Storage { .. },
+                    ..
+                } => BindingKind::StorageTexture,
+                naga::TypeInner::Image { .. } => BindingKind::Texture,
+                _ => return Err("unsupported handle binding".into()),
+            },
+            _ => continue,
+        };
+        let used_by = |stage| {
+            module
+                .entry_points
+                .iter()
+                .enumerate()
+                .any(|(index, point)| {
+                    point.stage == stage && !info.get_entry_point(index)[handle].is_empty()
+                })
+        };
+        bindings.push(Binding {
+            binding: resource.binding,
+            kind,
+            metal_slot: 0,
+            hlsl_register: 0,
+            vertex: used_by(ShaderStage::Vertex),
+            fragment: used_by(ShaderStage::Fragment),
+        });
+    }
+    bindings.sort_by_key(|binding| binding.binding);
+
+    let mut metal = [0u32; 3];
+    let mut hlsl = [0u32; 4];
+    for binding in &mut bindings {
+        let metal_class = match binding.kind {
+            BindingKind::Uniform | BindingKind::Storage { .. } => 0,
+            BindingKind::Texture | BindingKind::StorageTexture => 1,
+            BindingKind::Sampler => 2,
+        };
+        binding.metal_slot = metal[metal_class];
+        metal[metal_class] += 1;
+        let hlsl_class = match binding.kind {
+            BindingKind::Uniform => 0,
+            BindingKind::Texture | BindingKind::Storage { writable: false } => 1,
+            BindingKind::StorageTexture | BindingKind::Storage { writable: true } => 2,
+            BindingKind::Sampler => 3,
+        };
+        binding.hlsl_register = hlsl[hlsl_class];
+        hlsl[hlsl_class] += 1;
+    }
+    if metal[0] > VERTEX_BUFFER_TOP + 1 - MAX_VERTEX_BUFFERS {
+        return Err(format!(
+            "{} buffer bindings leave no room for vertex buffers",
+            metal[0]
+        ));
+    }
+    Ok(bindings)
+}
+
+fn is_runtime_sized(module: &naga::Module, ty: naga::Handle<naga::Type>) -> bool {
+    match &module.types[ty].inner {
+        naga::TypeInner::Array { size, .. } => *size == naga::ArraySize::Dynamic,
+        naga::TypeInner::Struct { members, .. } => members
+            .last()
+            .is_some_and(|member| is_runtime_sized(module, member.ty)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = "
+        struct Camera { view_proj: mat4x4<f32> }
+        @group(0) @binding(3) var<uniform> camera: Camera;
+        @group(0) @binding(1) var paint: texture_2d<f32>;
+        @group(0) @binding(2) var paint_sampler: sampler;
+        @group(0) @binding(0) var<uniform> tint: vec4<f32>;
+        struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
+        @vertex fn vs(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Out {
+            return Out(camera.view_proj * vec4<f32>(position, 1.0), uv);
+        }
+        @fragment fn fs(input: Out) -> @location(0) vec4<f32> {
+            return textureSample(paint, paint_sampler, input.uv) * tint;
+        }
+    ";
+
+    #[test]
+    fn assigns_slots_by_kind_in_binding_order() {
+        let shader = ParsedShader::new("test", SOURCE).unwrap();
+        let slots: Vec<_> = shader
+            .bindings
+            .iter()
+            .map(|binding| (binding.binding, binding.metal_slot, binding.hlsl_register))
+            .collect();
+        assert_eq!(slots, [(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 1, 1)]);
+        let camera = shader.binding(3).unwrap();
+        assert!(camera.vertex && !camera.fragment);
+        let tint = shader.binding(0).unwrap();
+        assert!(!tint.vertex && tint.fragment);
+    }
+
+    #[test]
+    fn rejects_other_groups() {
+        let error = ParsedShader::new(
+            "test",
+            "@group(1) @binding(0) var<uniform> value: vec4<f32>;
+             @fragment fn fs() -> @location(0) vec4<f32> { return value; }",
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("@group(0)"), "{error}");
+    }
+
+    #[cfg(any(target_os = "windows", feature = "build"))]
+    #[test]
+    fn hlsl_binds_samplers_to_registers() {
+        let shader = ParsedShader::new("test", SOURCE).unwrap();
+        let (hlsl, _) = shader.to_hlsl().unwrap();
+        assert!(!hlsl.contains("naga"), "{hlsl}");
+        assert!(
+            hlsl.contains("SamplerState paint_sampler : register(s0);"),
+            "{hlsl}"
+        );
+        assert!(
+            hlsl.contains("register(t0)") && hlsl.contains("register(b1)"),
+            "{hlsl}"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn msl_uses_assigned_slots() {
+        let shader = ParsedShader::new("test", SOURCE).unwrap();
+        let (msl, names) = shader.to_msl().unwrap();
+        assert!(msl.contains("[[buffer(1)]]"), "{msl}");
+        assert!(msl.contains("[[sampler(0)]]"), "{msl}");
+        assert_eq!(names.len(), 2);
+    }
+}

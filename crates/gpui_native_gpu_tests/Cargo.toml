@@ -1,0 +1,31 @@
+[package]
+name = "gpui_native_gpu_tests"
+version.workspace = true
+edition.workspace = true
+publish = false
+license = "Apache-2.0"
+description = "Tests for gpui_native_gpu that build their shaders the way an application does"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/gpui_native_gpu_tests.rs"
+doctest = false
+
+[features]
+runtime_shaders = ["gpui_native_gpu/runtime_shaders"]
+
+[dependencies]
+gpui_native_gpu = { path = "../gpui_native_gpu" }
+
+[build-dependencies]
+gpui_native_gpu = { path = "../gpui_native_gpu", default-features = false, features = ["build"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
+objc2.workspace = true
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice", "MTLCommandQueue"] }
