@@ -1,6 +1,8 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    TISGetInputSourceProperty, WindowFrameSource,
+    drawable_request::{Acquired, DrawableRequest},
+    events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     main_thread_marker, ns_string, renderer,
 };
@@ -8,17 +10,15 @@ use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
-    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
+    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
+    KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
     WindowVisibility, point, px, size,
 };
-#[cfg(any(test, feature = "test-support"))]
-use image::RgbaImage;
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 use core_foundation_sys::base::CFEqual;
@@ -682,6 +682,7 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
+    drawable: DrawableRequest,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -799,6 +800,7 @@ impl MacWindowState {
                 buttons.close.updateTrackingAreas();
                 buttons.minimize.updateTrackingAreas();
                 buttons.zoom.updateTrackingAreas();
+                Self::update_button_group_tracking(&titlebar_container);
             }
         }
     }
@@ -897,6 +899,31 @@ impl MacWindowState {
             buttons.close.updateTrackingAreas();
             buttons.minimize.updateTrackingAreas();
             buttons.zoom.updateTrackingAreas();
+            Self::update_button_group_tracking(&titlebar_container);
+        }
+    }
+
+    /// Moves the window frame's hover area for the traffic lights to where the buttons are now.
+    ///
+    /// The buttons show their glyphs while the pointer is over the group, and the window's frame
+    /// view tracks that over the rect the buttons had when it last built its tracking areas.
+    /// Updating the buttons' own tracking areas leaves that rect where it was, so after a move the
+    /// glyphs appear only where the old and new rects overlap and flicker as the pointer crosses
+    /// the edge. AppKit rebuilds the rect from the current button frames in the frame view's
+    /// private `_updateMouseTracking`, which it calls itself after a live resize.
+    fn update_button_group_tracking(titlebar_container: &NSView) {
+        // SAFETY: `titlebar_container` is the titlebar container of a live window, so its
+        // superview is that window's frame view. The private selector is sent only when the view
+        // responds to it, and it takes no arguments and returns nothing.
+        unsafe {
+            let Some(frame_view) = titlebar_container.superview() else {
+                return;
+            };
+            let responds: Bool =
+                msg_send![&*frame_view, respondsToSelector: sel!(_updateMouseTracking)];
+            if responds.as_bool() {
+                let _: () = msg_send![&*frame_view, _updateMouseTracking];
+            }
         }
     }
 
@@ -930,25 +957,12 @@ impl MacWindowState {
     }
 
     fn stop_display_link(&mut self) {
+        self.drawable.discard();
         match &mut self.frame_source {
             FrameSource::View(link) => link.stop(),
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
             FrameSource::DisplayLink(None) => {}
         }
-    }
-
-    fn is_maximized(&self) -> bool {
-        fn rect_to_size(rect: NSRect) -> Size<Pixels> {
-            let NSSize { width, height } = rect.size;
-            size(width.into(), height.into())
-        }
-
-        let bounds = self.bounds();
-        let screen_frame = self
-            .native_window()
-            .screen()
-            .map_or_default(|screen| screen.visibleFrame());
-        bounds.size == rect_to_size(screen_frame)
     }
 
     fn is_fullscreen(&self) -> bool {
@@ -982,26 +996,11 @@ impl MacWindowState {
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
-        let mut window_frame = self.native_window().frame();
+        let window_frame = self.native_window().frame();
         let Some(screen) = self.native_window().screen() else {
             return Bounds::new(point(px(0.), px(0.)), gpui::DEFAULT_WINDOW_SIZE);
         };
-        let screen_frame = screen.frame();
-
-        // Flip the y coordinate to be top-left origin
-        window_frame.origin.y =
-            screen_frame.size.height - window_frame.origin.y - window_frame.size.height;
-
-        Bounds::new(
-            point(
-                px((window_frame.origin.x - screen_frame.origin.x) as f32),
-                px((window_frame.origin.y + screen_frame.origin.y) as f32),
-            ),
-            size(
-                px(window_frame.size.width as f32),
-                px(window_frame.size.height as f32),
-            ),
-        )
+        bounds_from_ns_rect(window_frame, screen.frame())
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -1147,9 +1146,17 @@ impl MacWindow {
                 ),
             );
 
+            // `bounds` is the frame, as `bounds()` reports it, so leave room for
+            // the title bar inside it. `setFrameTopLeftPoint:` positions the frame
+            // below; only the content size matters here.
+            let content_rect: NSRect = msg_send![
+                class!(NSWindow),
+                contentRectForFrameRect: window_rect,
+                styleMask: style_mask
+            ];
             let native_window: *mut AnyObject = msg_send![
                 native_window,
-                initWithContentRect: window_rect,
+                initWithContentRect: content_rect,
                 styleMask: style_mask,
                 backing: NSBackingStoreType::Buffered,
                 defer: Bool::NO,
@@ -1213,6 +1220,7 @@ impl MacWindow {
                     cursor_visible,
                     frame_source,
                     renderer,
+                    drawable: DrawableRequest::default(),
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -1529,6 +1537,7 @@ impl Drop for MacWindow {
         // the adapter here so the native view, its `CAMetalLayer` and the
         // renderer's command queue are actually released with the window.
         drop(this.accesskit_adapter.take());
+        this.drawable.discard();
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
@@ -1602,7 +1611,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn is_maximized(&self) -> bool {
-        self.0.as_ref().lock().is_maximized()
+        self.0.lock().native_window().isZoomed()
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -1625,24 +1634,66 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
-    fn move_to(&mut self, origin: Point<Pixels>) {
-        let this = self.0.lock();
-        let native_window = this.native_window;
-        let closed = this.closed.clone();
-        this.foreground_executor
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        let state = self.0.clone();
+        let (window, closed, foreground_executor) = {
+            let this = self.0.lock();
+            (
+                this.native_window,
+                this.closed.clone(),
+                this.foreground_executor.clone(),
+            )
+        };
+        let marker = self.1;
+        foreground_executor
             .spawn(async move {
-                if_window_not_closed(closed, || unsafe {
-                    let screen: *mut AnyObject = msg_send![native_window, screen];
-                    if screen.is_null() {
-                        return;
+                if_window_not_closed(closed, || {
+                    {
+                        let this = state.lock();
+                        if this.is_fullscreen() || this.simple_fullscreen_state.is_some() {
+                            return;
+                        }
                     }
-                    let screen_frame: NSRect = msg_send![screen, frame];
-                    let window_frame: NSRect = msg_send![native_window, frame];
-                    let x = screen_frame.origin.x + origin.x.as_f32() as f64;
-                    let y = screen_frame.size.height
-                        - (origin.y.as_f32() as f64 - screen_frame.origin.y)
-                        - window_frame.size.height;
-                    let _: () = msg_send![native_window, setFrameOrigin: NSPoint::new(x, y)];
+
+                    let target_screen = match display_id {
+                        Some(display_id) => {
+                            let Some(screen) =
+                                NSScreen::screens(marker).into_iter().find(|screen| {
+                                    display_id_for_screen(
+                                        Retained::as_ptr(screen).cast_mut().cast(),
+                                    )
+                                    .is_some_and(|id| DisplayId::new(id as u64) == display_id)
+                                })
+                            else {
+                                return;
+                            };
+                            Some(screen)
+                        }
+                        None => {
+                            // SAFETY: `window` is a live `NSWindow` checked by
+                            // `if_window_not_closed` and we are on the main thread.
+                            unsafe { (&*window.cast::<NSWindow>()).screen() }
+                                .or_else(|| NSScreen::mainScreen(marker))
+                        }
+                    };
+
+                    // SAFETY: `window` is a live `NSWindow` checked by
+                    // `if_window_not_closed` and we are on the main thread.
+                    unsafe {
+                        let frame = if let Some(screen) = target_screen {
+                            ns_rect_from_bounds(bounds, screen.frame())
+                        } else {
+                            let current = (&*window.cast::<NSWindow>()).frame();
+                            NSRect::new(
+                                current.origin,
+                                NSSize::new(
+                                    bounds.size.width.as_f32() as f64,
+                                    bounds.size.height.as_f32() as f64,
+                                ),
+                            )
+                        };
+                        let _: () = msg_send![window, setFrame: frame, display: Bool::YES];
+                    }
                 })
             })
             .detach();
@@ -2347,17 +2398,37 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
-    fn draw(&self, scene: &gpui::Scene) {
-        if let Some(view_link) = &self.2 {
-            view_link.did_present();
-        }
+    fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         let mut this = self.0.lock();
+        let acquired = if let Some(view_link) = &self.2 {
+            let result = this.drawable.for_draw(
+                &this.renderer,
+                &this.foreground_executor.background_executor(),
+            );
+            if matches!(result, Acquired::Pending) {
+                drop(this);
+                log::trace!("no drawable ready, deferring presentation");
+                return gpui::DrawOutcome::Deferred;
+            }
+            if !matches!(result, Acquired::Failed) {
+                view_link.did_present();
+            }
+            result
+        } else {
+            Acquired::Synchronous
+        };
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        match acquired {
+            Acquired::Drawable(drawable) => this.renderer.draw_with_drawable(scene, Some(drawable)),
+            Acquired::Synchronous => this.renderer.draw(scene),
+            Acquired::Failed => log::error!("failed to retrieve next drawable"),
+            Acquired::Pending => unreachable!("deferred above"),
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
+        gpui::DrawOutcome::Presented
     }
 
     unsafe fn attach_native_view(
@@ -2406,7 +2477,7 @@ impl PlatformWindow for MacWindow {
         }))
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }
 
@@ -2833,7 +2904,7 @@ impl PlatformWindow for MacWindow {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&self, scene: &gpui::Scene) -> Result<RgbaImage> {
+    fn render_to_image(&self, scene: &gpui::Scene) -> Result<gpui::BgraImage> {
         let mut this = self.0.lock();
         this.renderer.render_to_image(scene)
     }
@@ -3214,6 +3285,33 @@ fn is_ime_input_source_active(_: MainThreadMarker) -> bool {
     }
 }
 
+fn should_send_key_to_ime_first(
+    keystroke: &Keystroke,
+    is_composing: bool,
+    prefers_ime: impl FnOnce(Option<&Keystroke>) -> bool,
+) -> bool {
+    if is_composing {
+        return true;
+    }
+
+    let modifiers = keystroke.modifiers;
+    if modifiers.control || modifiers.function || modifiers.platform {
+        // The IME can consume shortcuts like Cmd+` on dead-key layouts.
+        return false;
+    }
+
+    match keystroke.key_char.as_deref() {
+        // A candidate menu can use arrows or Esc even without marked text.
+        None => true,
+        Some(text) => {
+            // Only Option shortcuts can override the IME. Plain letters must
+            // still reach it even if the application binds them.
+            text.chars().all(|character| !character.is_control())
+                && prefers_ime(modifiers.alt.then_some(keystroke))
+        }
+    }
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3259,43 +3357,15 @@ extern "C" fn handle_key_event(
                     .flatten()
                     .is_some();
 
-            // If we're composing, send the key to the input handler first;
-            // otherwise we only send to the input handler if we don't have a matching binding.
-            // The input handler may call `do_command_by_selector` if it doesn't know how to handle
-            // a key. If it does so, it will return YES so we won't send the key twice.
-            // We also do this for non-printing keys (like arrow keys and escape) as the IME menu
-            // may need them even if there is no marked text;
-            // however we skip keys with control or the input handler adds control-characters to the buffer.
-            // and keys with function, as the input handler swallows them.
-            // and keys with platform (Cmd), so that Cmd+key events (e.g. Cmd+`) are not
-            // consumed by the IME on non-QWERTY / dead-key layouts.
-            // We also send printable keys to the IME first when an IME input source (e.g. Japanese,
-            // Korean, Chinese) is active and the input handler accepts text input. This prevents
-            // multi-stroke keybindings like `jj` from intercepting keys that the IME should compose
-            // (e.g. typing 'ji' should produce 'じ', not 'jい'). If the IME doesn't handle the key,
-            // it calls `doCommandBySelector:` which routes it back to keybinding matching.
-            let is_ime_printable_key = !is_composing
-                && key_down_event
-                    .keystroke
-                    .key_char
-                    .as_ref()
-                    .is_some_and(|key_char| key_char.chars().all(|c| !c.is_control()))
-                && !key_down_event.keystroke.modifiers.control
-                && !key_down_event.keystroke.modifiers.function
-                && !key_down_event.keystroke.modifiers.platform
-                && main_thread_marker().is_some_and(is_ime_input_source_active)
-                && with_input_handler(this, |input_handler| {
-                    input_handler.query_prefers_ime_for_printable_keys()
-                })
-                .unwrap_or(false);
-
-            if is_composing
-                || is_ime_printable_key
-                || (key_down_event.keystroke.key_char.is_none()
-                    && !key_down_event.keystroke.modifiers.control
-                    && !key_down_event.keystroke.modifiers.function
-                    && !key_down_event.keystroke.modifiers.platform)
-            {
+            if should_send_key_to_ime_first(&key_down_event.keystroke, is_composing, |shortcut| {
+                main_thread_marker().is_some_and(is_ime_input_source_active)
+                    && with_input_handler(this, |handler| match shortcut {
+                        Some(key) => handler.query_prefers_ime_for_keystroke(key),
+                        None => handler.query_prefers_ime_for_printable_keys(),
+                    })
+                    .unwrap_or(false)
+            }) {
+                // If the IME calls doCommandBySelector:, that callback does the key dispatch.
                 {
                     let mut lock = window_state.as_ref().lock();
                     lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
@@ -4070,7 +4140,20 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
         signal_source: FrameRequestSource::NativeCallback,
         ..Default::default()
     });
-    window_state.lock().request_frame_callback = Some(callback);
+    let mut lock = window_state.lock();
+    lock.request_frame_callback = Some(callback);
+    // Acquire at most one frame ahead, and only while GPUI wants another frame.
+    // Without that demand, return the drawable so a window that went idle
+    // doesn't hold one of the layer's three.
+    if frames.has_pending_wake() {
+        lock.drawable.prefetch(
+            lock.renderer.layer().expect("window renderer has a layer"),
+            &lock.foreground_executor.background_executor(),
+        );
+    } else {
+        lock.drawable.discard();
+    }
+    drop(lock);
     frames.end_frame();
     native_views::check_pointer_after_frame(window_state);
 }
@@ -4793,9 +4876,90 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
     }
 }
 
+fn bounds_from_ns_rect(window_frame: NSRect, screen_frame: NSRect) -> Bounds<Pixels> {
+    // Flip the y coordinate to be top-left origin.
+    let flipped_y = screen_frame.size.height - window_frame.origin.y - window_frame.size.height;
+
+    Bounds::new(
+        point(
+            px((window_frame.origin.x - screen_frame.origin.x) as f32),
+            px((flipped_y + screen_frame.origin.y) as f32),
+        ),
+        size(
+            px(window_frame.size.width as f32),
+            px(window_frame.size.height as f32),
+        ),
+    )
+}
+
+fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(
+            screen_frame.origin.x + bounds.origin.x.as_f32() as f64,
+            screen_frame.origin.y + screen_frame.size.height
+                - bounds.origin.y.as_f32() as f64
+                - bounds.size.height.as_f32() as f64,
+        ),
+        NSSize::new(
+            bounds.size.width.as_f32() as f64,
+            bounds.size.height.as_f32() as f64,
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_key_routing_queries_option_keys_only_outside_composition() {
+        for (key, character, is_composing, preference, ime_first) in [
+            ("alt-z", Some("Ω"), false, Some(false), false),
+            ("alt-shift-l", Some("Ò"), false, Some(false), false),
+            ("alt-shift-l", Some("Ò"), false, Some(true), true),
+            ("alt-shift-l", Some("Ò"), true, None, true),
+            ("l", Some("l"), false, Some(true), true),
+            ("l", Some("l"), false, Some(false), false),
+            ("left", None, false, None, true),
+            ("cmd-l", None, false, None, false),
+        ] {
+            let mut keystroke = Keystroke::parse(key).expect("valid key");
+            keystroke.key_char = character.map(str::to_owned);
+            let result = should_send_key_to_ime_first(&keystroke, is_composing, |shortcut| {
+                assert_eq!(shortcut, key.starts_with("alt-").then_some(&keystroke));
+                preference.expect("no lookup expected for this key")
+            });
+            assert_eq!(
+                result, ime_first,
+                "{key} with composition={is_composing} and preference={preference:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ns_rect_bounds_round_trip_across_screen_origins() {
+        let requested = Bounds::new(point(px(120.), px(80.)), size(px(1604.), px(1318.)));
+        let cases = [
+            (
+                NSRect::new(NSPoint::new(0., 0.), NSSize::new(1728., 1117.)),
+                NSRect::new(NSPoint::new(120., -281.), NSSize::new(1604., 1318.)),
+            ),
+            (
+                NSRect::new(NSPoint::new(1728., 323.), NSSize::new(3008., 1692.)),
+                NSRect::new(NSPoint::new(1848., 617.), NSSize::new(1604., 1318.)),
+            ),
+            (
+                NSRect::new(NSPoint::new(-2560., -200.), NSSize::new(2560., 1440.)),
+                NSRect::new(NSPoint::new(-2440., -158.), NSSize::new(1604., 1318.)),
+            ),
+        ];
+
+        for (screen_frame, expected_frame) in cases {
+            let frame = ns_rect_from_bounds(requested, screen_frame);
+            assert_eq!(frame, expected_frame);
+            assert_eq!(bounds_from_ns_rect(frame, screen_frame), requested);
+        }
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {

@@ -262,6 +262,20 @@ impl WaylandSurfaceState {
             .get_xdg_surface(&surface, &globals.qh, surface.id());
 
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+
+        // Compositors match the window to its application as soon as the toplevel
+        // exists, so the app ID must be set before the slow renderer creation.
+        if let Some(title) = params
+            .titlebar
+            .as_ref()
+            .and_then(|titlebar| titlebar.title.as_ref())
+        {
+            toplevel.set_title(title.to_string());
+        }
+        if let Some(app_id) = params.app_id.as_ref() {
+            toplevel.set_app_id(app_id.clone());
+        }
+
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
         if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
@@ -636,14 +650,6 @@ impl WaylandWindowState {
         };
 
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
-            if let Some(title) = options.titlebar.and_then(|titlebar| titlebar.title) {
-                xdg_state.toplevel.set_title(title.to_string());
-            }
-
-            if let Some(app_id) = options.app_id.as_ref() {
-                xdg_state.toplevel.set_app_id(app_id.clone());
-            }
-
             // Set max window size based on the GPU's maximum texture dimension.
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size() as i32;
@@ -1086,7 +1092,7 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    fn request_redraw(&self) {
+    pub(super) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
         self.schedule_frame();
     }
@@ -1135,7 +1141,7 @@ impl WaylandWindowStatePtr {
                 let mut state = self.state.borrow_mut();
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
-                    let got_unmaximized = state.maximized && !configure.maximized;
+                    let was_maximized = state.maximized;
                     let fullscreen_changed = state.fullscreen != configure.fullscreen;
                     let mode_changed = fullscreen_changed || state.maximized != configure.maximized;
                     state.fullscreen = configure.fullscreen;
@@ -1152,12 +1158,12 @@ impl WaylandWindowStatePtr {
                             state.resize_throttle = true;
                         }
                         if !configure.fullscreen && !configure.maximized {
-                            if got_unmaximized {
-                                configure.size = Some(state.window_bounds.size);
-                            } else if state.surface_state.xdg_surface().is_some() {
+                            if state.surface_state.xdg_surface().is_some() {
                                 // Only xdg sizes describe window geometry excluding client insets.
-                                configure.size =
-                                    compute_outer_size(state.inset(), configure.size, state.tiling);
+                                configure.size = configure.windowed_size(
+                                    state.inset(),
+                                    was_maximized.then_some(state.window_bounds.size),
+                                );
                             }
                             if let Some(size) = configure.size {
                                 state.window_bounds = Bounds {
@@ -1275,61 +1281,8 @@ impl WaylandWindowStatePtr {
                 height,
                 states,
             } => {
-                let size = if width == 0 || height == 0 {
-                    None
-                } else {
-                    Some(size(px(width as f32), px(height as f32)))
-                };
-
-                let states = extract_states::<xdg_toplevel::State>(&states);
-
-                let mut tiling = Tiling::default();
-                let mut fullscreen = false;
-                let mut maximized = false;
-                let mut resizing = false;
-                let mut visibility = WindowVisibility::Visible;
-
-                for state in states {
-                    match state {
-                        xdg_toplevel::State::Maximized => {
-                            maximized = true;
-                        }
-                        xdg_toplevel::State::Fullscreen => {
-                            fullscreen = true;
-                        }
-                        xdg_toplevel::State::Resizing => resizing = true,
-                        xdg_toplevel::State::Suspended => visibility = WindowVisibility::Hidden,
-                        xdg_toplevel::State::TiledTop => {
-                            tiling.top = true;
-                        }
-                        xdg_toplevel::State::TiledLeft => {
-                            tiling.left = true;
-                        }
-                        xdg_toplevel::State::TiledRight => {
-                            tiling.right = true;
-                        }
-                        xdg_toplevel::State::TiledBottom => {
-                            tiling.bottom = true;
-                        }
-                        _ => {
-                            // noop
-                        }
-                    }
-                }
-
-                if fullscreen || maximized {
-                    tiling = Tiling::tiled();
-                }
-
-                let mut state = self.state.borrow_mut();
-                state.in_progress_configure = Some(InProgressConfigure {
-                    size,
-                    fullscreen,
-                    maximized,
-                    resizing,
-                    visibility,
-                    tiling,
-                });
+                self.state.borrow_mut().in_progress_configure =
+                    Some(InProgressConfigure::toplevel(width, height, &states));
 
                 false
             }
@@ -1663,6 +1616,9 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn set_focused(&self, focus: bool) {
+        if self.state.borrow().active == focus {
+            return;
+        }
         self.state.borrow_mut().active = focus;
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
@@ -2104,11 +2060,11 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut state = self.borrow_mut();
         let state = &mut *state;
         let Some(renderer) = &mut state.renderer else {
-            return;
+            return gpui::DrawOutcome::Presented;
         };
 
         if renderer.device_lost() {
@@ -2130,7 +2086,7 @@ impl PlatformWindow for WaylandWindow {
             }
 
             state.redraw_requested = true;
-            return;
+            return gpui::DrawOutcome::Presented;
         }
 
         // Surface state changed during this GPUI tick is included in this presentation.
@@ -2150,13 +2106,14 @@ impl PlatformWindow for WaylandWindow {
         if renderer.needs_redraw() {
             state.redraw_requested = true;
         }
+        gpui::DrawOutcome::Presented
     }
 
     fn schedule_frame(&self) {
         self.0.schedule_frame();
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.borrow()
             .renderer
             .as_ref()
@@ -2591,30 +2548,54 @@ impl ResizeEdgeWaylandExt for ResizeEdge {
     }
 }
 
-/// The configuration event is in terms of the window geometry, which we are constantly
-/// updating to account for the client decorations. But that's not the area we want to render
-/// to, due to our intrusize CSD. So, here we calculate the 'actual' size, by adding back in the insets
-fn compute_outer_size(
-    inset: Pixels,
-    new_size: Option<Size<Pixels>>,
-    tiling: Tiling,
-) -> Option<Size<Pixels>> {
-    new_size.map(|mut new_size| {
-        if !tiling.top {
-            new_size.height += inset;
+impl InProgressConfigure {
+    fn toplevel(width: i32, height: i32, states: &[u8]) -> Self {
+        let mut configure = Self {
+            size: (width != 0 && height != 0).then(|| size(px(width as f32), px(height as f32))),
+            fullscreen: false,
+            maximized: false,
+            resizing: false,
+            visibility: WindowVisibility::Visible,
+            tiling: Tiling::default(),
+        };
+        for state in extract_states::<xdg_toplevel::State>(states) {
+            match state {
+                xdg_toplevel::State::Maximized => configure.maximized = true,
+                xdg_toplevel::State::Fullscreen => configure.fullscreen = true,
+                xdg_toplevel::State::Resizing => configure.resizing = true,
+                xdg_toplevel::State::Suspended => configure.visibility = WindowVisibility::Hidden,
+                xdg_toplevel::State::TiledTop => configure.tiling.top = true,
+                xdg_toplevel::State::TiledLeft => configure.tiling.left = true,
+                xdg_toplevel::State::TiledRight => configure.tiling.right = true,
+                xdg_toplevel::State::TiledBottom => configure.tiling.bottom = true,
+                _ => {}
+            }
         }
-        if !tiling.bottom {
-            new_size.height += inset;
+        if configure.fullscreen || configure.maximized {
+            configure.tiling = Tiling::tiled();
         }
-        if !tiling.left {
-            new_size.width += inset;
-        }
-        if !tiling.right {
-            new_size.width += inset;
-        }
+        configure
+    }
 
-        new_size
-    })
+    fn windowed_size(&self, inset: Pixels, restore: Option<Size<Pixels>>) -> Option<Size<Pixels>> {
+        // Fall back to the saved outer size only when the compositor gave no complete geometry.
+        let Some(mut outer) = self.size else {
+            return restore;
+        };
+        if !self.tiling.top {
+            outer.height += inset;
+        }
+        if !self.tiling.bottom {
+            outer.height += inset;
+        }
+        if !self.tiling.left {
+            outer.width += inset;
+        }
+        if !self.tiling.right {
+            outer.width += inset;
+        }
+        Some(outer)
+    }
 }
 
 fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) -> Bounds<Pixels> {
@@ -2634,6 +2615,32 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
     }
 
     bounds
+}
+
+#[cfg(test)]
+mod toplevel_size_tests {
+    use super::*;
+
+    #[test]
+    fn first_unmaximize_configure_prefers_compositor_geometry() {
+        let restore = size(px(1280.), px(860.));
+        let inset = px(10.);
+        let previous = InProgressConfigure::toplevel(
+            3200,
+            1800,
+            &(xdg_toplevel::State::Maximized as u32).to_ne_bytes(),
+        );
+        let resizing = (xdg_toplevel::State::Resizing as u32).to_ne_bytes();
+        let fallback = previous.maximized.then_some(restore);
+        let resize = InProgressConfigure::toplevel(3042, 1670, &resizing);
+        assert_eq!(
+            resize.windowed_size(inset, fallback),
+            Some(size(px(3062.), px(1690.)))
+        );
+
+        let unspecified = InProgressConfigure::toplevel(0, 0, &[]);
+        assert_eq!(unspecified.windowed_size(inset, fallback), Some(restore));
+    }
 }
 
 #[cfg(test)]

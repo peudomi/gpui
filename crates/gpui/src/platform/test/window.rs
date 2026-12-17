@@ -1,21 +1,19 @@
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId,
+    DrawOutcome, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
+    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
+    platform::test::{TestDisplay, TestPlatform},
 };
 use gpui_util::ResultExt as _;
-#[cfg(any(test, feature = "test-support"))]
-use image::RgbaImage;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::{
     cell::Cell,
     path::PathBuf,
     rc::{Rc, Weak},
-    sync::{self, Arc},
 };
 
 pub(crate) struct TestWindowState {
@@ -28,8 +26,7 @@ pub(crate) struct TestWindowState {
     pub(crate) document_path: Option<std::path::PathBuf>,
     pub(crate) previewed_file: Option<(std::path::PathBuf, Vec<crate::KeybindingKeystroke>)>,
     platform: Weak<TestPlatform>,
-    // TODO: Replace with `Rc`
-    sprite_atlas: Arc<dyn PlatformAtlas>,
+    sprite_atlas: Rc<dyn PlatformAtlas>,
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
@@ -58,6 +55,8 @@ pub(crate) struct TestWindowState {
     frame_wake_count: Rc<Cell<usize>>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
+    next_draw_outcome: Option<DrawOutcome>,
+    draw_count: usize,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
@@ -115,9 +114,9 @@ impl TestWindow {
         display: Rc<dyn PlatformDisplay>,
         renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     ) -> Self {
-        let sprite_atlas: Arc<dyn PlatformAtlas> = match &renderer {
+        let sprite_atlas: Rc<dyn PlatformAtlas> = match &renderer {
             Some(r) => r.sprite_atlas(),
-            None => Arc::new(HeadlessAtlas::default()),
+            None => Rc::new(HeadlessAtlas::default()),
         };
         Self(Rc::new(Mutex::new(TestWindowState {
             a11y_callbacks: None,
@@ -158,6 +157,8 @@ impl TestWindow {
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_scheduled: false,
             frame_callback_pending: false,
+            next_draw_outcome: None,
+            draw_count: 0,
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
@@ -367,6 +368,16 @@ impl TestWindow {
         self.0.lock().frame_wake_count.get()
     }
 
+    /// Sets the [`DrawOutcome`] returned by the next [`PlatformWindow::draw`] call.
+    pub fn set_next_draw_outcome(&self, outcome: DrawOutcome) {
+        self.0.lock().next_draw_outcome = Some(outcome);
+    }
+
+    /// Returns how many times [`PlatformWindow::draw`] has been called on this window.
+    pub fn draw_count(&self) -> usize {
+        self.0.lock().draw_count
+    }
+
     /// Delivers a frame request to the window, as the platform's frame source
     /// would.
     pub fn simulate_frame_request(&self, options: RequestFrameOptions) {
@@ -459,6 +470,81 @@ impl PlatformWindow for TestWindow {
     fn resize(&mut self, size: Size<Pixels>) {
         let mut lock = self.0.lock();
         lock.bounds.size = size;
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        let (platform, size_changed, origin_changed, display_changed) = {
+            let mut lock = self.0.lock();
+            if lock.is_fullscreen {
+                return;
+            }
+            let platform = lock.platform.upgrade();
+            let display_changed = if let Some(display_id) = display_id {
+                let Some(display) = platform
+                    .as_ref()
+                    .and_then(|p| p.displays().into_iter().find(|d| d.id() == display_id))
+                else {
+                    return;
+                };
+                let changed = lock.display.id() != display.id();
+                lock.display = display;
+                changed
+            } else {
+                false
+            };
+            let prev = std::mem::replace(&mut lock.bounds, bounds);
+            (
+                platform,
+                prev.size != bounds.size,
+                prev.origin != bounds.origin,
+                display_changed,
+            )
+        };
+        if !(size_changed || origin_changed || display_changed) {
+            return;
+        }
+        let Some(platform) = platform else {
+            return;
+        };
+        let state = Rc::downgrade(&self.0);
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                if display_changed {
+                    let callback = state.lock().display_changed_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        state
+                            .lock()
+                            .display_changed_callback
+                            .get_or_insert(callback);
+                    }
+                }
+                if size_changed {
+                    let (size, scale, callback) = {
+                        let mut lock = state.lock();
+                        (
+                            lock.bounds.size,
+                            lock.scale_factor,
+                            lock.resize_callback.take(),
+                        )
+                    };
+                    if let Some(mut callback) = callback {
+                        callback(size, scale);
+                        state.lock().resize_callback.get_or_insert(callback);
+                    }
+                } else if origin_changed {
+                    let callback = state.lock().moved_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback();
+                        state.lock().moved_callback.get_or_insert(callback);
+                    }
+                }
+            })
+            .detach();
     }
 
     fn scale_factor(&self) -> f32 {
@@ -717,23 +803,30 @@ impl PlatformWindow for TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> DrawOutcome {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
+        state.draw_count += 1;
+        if let Some(outcome) = state.next_draw_outcome.take()
+            && outcome != DrawOutcome::Presented
+        {
+            return outcome;
+        }
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();
         }
+        DrawOutcome::Presented
     }
 
-    fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.0.lock().sprite_atlas.clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<crate::BgraImage> {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
         let size = state.bounds.size;

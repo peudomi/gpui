@@ -2,12 +2,12 @@ use crate::metal_atlas::MetalAtlas;
 use crate::shader_quad::{MetalTextures, ShaderQuads};
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
+#[cfg(any(test, feature = "headless-renderer"))]
+use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
     ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
-#[cfg(any(test, feature = "headless-renderer"))]
-use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3, kCGColorSpaceExtendedSRGB};
@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, rc::Rc, slice, sync::Arc};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -144,7 +144,7 @@ pub struct MetalRenderer {
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-    sprite_atlas: Arc<MetalAtlas>,
+    sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     shader_quads: ShaderQuads,
     /// Offscreen render target reused across `render_scene` calls when
@@ -408,11 +408,7 @@ impl MetalRenderer {
 
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
-        #[expect(
-            clippy::arc_with_non_send_sync,
-            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
-        )]
-        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
+        let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
         let mut cache = ptr::null_mut();
         // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
         let status = unsafe {
@@ -469,7 +465,7 @@ impl MetalRenderer {
             .unwrap_or(ptr::null_mut())
     }
 
-    pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
+    pub fn sprite_atlas(&self) -> &Rc<MetalAtlas> {
         &self.sprite_atlas
     }
 
@@ -506,6 +502,16 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        self.draw_with_drawable(scene, None);
+    }
+
+    /// Draw into a drawable acquired in advance from this renderer's layer,
+    /// or acquire one synchronously when `None` is passed.
+    pub fn draw_with_drawable(
+        &mut self,
+        scene: &Scene,
+        acquired: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
+    ) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -531,7 +537,13 @@ impl MetalRenderer {
             flush.commit();
             flush.waitUntilCompleted();
         }
-        let Some(drawable) = layer.nextDrawable() else {
+        debug_assert!(
+            acquired
+                .as_ref()
+                .is_none_or(|drawable| std::ptr::eq(&*drawable.layer(), &*layer)),
+            "drawable must come from this renderer's layer"
+        );
+        let Some(drawable) = acquired.or_else(|| layer.nextDrawable()) else {
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
@@ -618,14 +630,14 @@ impl MetalRenderer {
         Ok(command_buffer)
     }
 
-    /// Renders the scene to a texture and returns the pixel data as an RGBA image.
+    /// Renders the scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing
     /// where we want to capture what would be rendered without displaying it.
     ///
     /// Note: This requires a layer-backed renderer. For headless rendering,
     /// use `render_scene_to_image()` instead.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
+    pub fn render_to_image(&mut self, scene: &Scene) -> Result<BgraImage> {
         let layer = self
             .layer
             .clone()
@@ -643,13 +655,13 @@ impl MetalRenderer {
     /// Renders a scene to an image without requiring a window or CAMetalLayer.
     ///
     /// This is the primary method for headless rendering. It creates an offscreen
-    /// texture, renders the scene to it, and returns the pixel data as an RGBA image.
+    /// texture, renders the scene to it, and returns the pixel data as a BGRA image.
     #[cfg(any(test, feature = "headless-renderer"))]
     pub fn render_scene_to_image(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<RgbaImage> {
+    ) -> Result<BgraImage> {
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
         objc2::rc::autoreleasepool(|_| self.render_offscreen(scene, size))
@@ -658,7 +670,7 @@ impl MetalRenderer {
     /// Renders a scene into a new offscreen texture of `size` and reads it
     /// back, without presenting anything.
     #[cfg(any(test, feature = "headless-renderer"))]
-    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
+    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<BgraImage> {
         check_render_target_size(size)?;
 
         let texture_descriptor = MTLTextureDescriptor::new();
@@ -698,7 +710,7 @@ impl MetalRenderer {
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
 
-        read_texture_to_image(&target_texture)
+        read_texture_to_image(&target_texture, self.opaque)
     }
 
     /// Renders a scene to a reused offscreen texture without reading pixels
@@ -1395,7 +1407,10 @@ fn new_command_encoder_for_texture(
 }
 
 #[cfg(any(test, feature = "headless-renderer"))]
-fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<RgbaImage> {
+fn read_texture_to_image(
+    texture: &ProtocolObject<dyn MTLTexture>,
+    opaque: bool,
+) -> Result<BgraImage> {
     let width = texture.width() as u32;
     let height = texture.height() as u32;
     let region = MTLRegion {
@@ -1436,12 +1451,11 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
         );
     }
 
-    // Convert BGRA to RGBA (swap B and R channels)
-    for chunk in pixels.chunks_exact_mut(4) {
-        chunk.swap(0, 2);
+    if opaque {
+        BgraImage::from_bgra(width, height, pixels)
+    } else {
+        BgraImage::from_premultiplied_bgra(width, height, pixels)
     }
-
-    RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
 }
 
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -1824,7 +1838,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<BgraImage> {
         self.renderer.render_scene_to_image(scene, size)
     }
 
@@ -1840,7 +1854,7 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
         Ok(())
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
     }
 
@@ -1970,7 +1984,7 @@ mod tests {
         let image = renderer
             .render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))
             .unwrap();
-        for image::Rgba([red, green, blue, alpha]) in image.pixels() {
+        for [blue, green, red, alpha] in image.pixels() {
             assert!(red.abs_diff(128) <= 2);
             assert!(green.abs_diff(128) <= 2);
             assert!(blue.abs_diff(128) <= 2);
@@ -2007,10 +2021,14 @@ mod tests {
             blit.endEncoding();
         }
         drop(scene);
+        let opaque = renderer.opaque;
         drop(renderer);
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
-        assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+        assert_eq!(
+            read_texture_to_image(&target_texture, opaque).unwrap(),
+            image
+        );
     }
 }

@@ -20,7 +20,7 @@ use windows::Win32::{
 };
 use windows::core::BOOL;
 
-use crate::current_modifiers;
+use crate::keyboard::current_modifiers;
 use pointer::PointerSource;
 use wintab::WintabSource;
 

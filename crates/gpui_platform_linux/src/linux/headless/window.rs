@@ -8,7 +8,6 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::{
     Bounds, Capslock, DispatchEventResult, GpuSpecs, HeadlessAtlas, Modifiers, Pixels,
@@ -190,10 +189,12 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
-    fn draw(&self, _scene: &Scene) {}
+    fn draw(&self, _scene: &Scene) -> gpui::DrawOutcome {
+        gpui::DrawOutcome::Presented
+    }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        Arc::new(HeadlessAtlas::default())
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
+        Rc::new(HeadlessAtlas::default())
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
