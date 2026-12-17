@@ -28,7 +28,11 @@ color and depth attachment, which take no memory where the device supports
 it, and the single-sample texture the window shows. Textures grow in steps of
 256 pixels, so resizing a window rarely recreates them; the image is the
 top-left `size()` pixels (`uv_scale()` for sampled coordinates).
-`render_pass` clears and sets the viewport, and `texture_id(window)`
+`render` clears, runs the draw calls on a pass limited to the image and leaves
+the image in the shown texture. On GPUs whose attachments take memory (or with
+`ViewportAttachments::Shared`), targets drawn on one queue share multisampled
+color, depth and a resolve texture as large as the largest of them and copy
+their own area out, instead of each holding its own. `texture_id(window)`
 registers the shown texture again after `resize` recreated it, releasing the
 old registration. Each window needs its own target.
 

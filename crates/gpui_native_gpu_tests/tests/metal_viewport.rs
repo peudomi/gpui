@@ -7,7 +7,8 @@ use gpui::{
 use gpui_native_gpu::{
     Buffer, BufferDesc, BufferUsage, ColorTarget, CompareFunction, DepthState, Extent, GpuDevice,
     GpuError, RenderPipeline, RenderPipelineDesc, TextureData, TextureRegion, Topology,
-    VertexAttribute, VertexBufferLayout, VertexFormat, ViewportTarget, ViewportTargetDesc,
+    VertexAttribute, VertexBufferLayout, VertexFormat, ViewportAttachments, ViewportTarget,
+    ViewportTargetDesc,
 };
 use gpui_native_gpu_tests::MESH;
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
@@ -104,12 +105,13 @@ impl Scene {
             Some(window) => device.begin_frame(window).unwrap(),
             None => device.begin_frame_on_default_queue().unwrap(),
         };
-        {
-            let mut pass = target.render_pass(&mut frame, [0., 0., 0., 1.]).unwrap();
-            pass.set_pipeline(&self.pipeline).unwrap();
-            pass.set_vertex_buffer(0, &self.vertices, 0).unwrap();
-            pass.draw(0..self.count).unwrap();
-        }
+        target
+            .render(&mut frame, [0., 0., 0., 1.], |pass| {
+                pass.set_pipeline(&self.pipeline)?;
+                pass.set_vertex_buffer(0, &self.vertices, 0)?;
+                pass.draw(0..self.count)
+            })
+            .unwrap();
         frame.submit().unwrap();
     }
 }
@@ -140,35 +142,79 @@ fn allocation_grows_in_steps_and_shrinks_with_slack() {
     let mut target = ViewportTarget::new(&device, &desc, Extent::new(100, 50)).unwrap();
     assert_eq!(target.allocated_size(), Extent::new(256, 256));
     assert_eq!(target.uv_scale(), [100. / 256., 50. / 256.]);
-    assert!(!target.resize(&device, Extent::new(256, 200)).unwrap());
-    assert!(target.resize(&device, Extent::new(300, 200)).unwrap());
+    assert!(!target.resize(Extent::new(256, 200)).unwrap());
+    assert!(target.resize(Extent::new(300, 200)).unwrap());
     assert_eq!(target.allocated_size(), Extent::new(512, 256));
-    assert!(!target.resize(&device, Extent::new(250, 200)).unwrap());
-    assert!(target.resize(&device, Extent::new(700, 200)).unwrap());
-    assert!(target.resize(&device, Extent::new(100, 200)).unwrap());
+    assert!(!target.resize(Extent::new(250, 200)).unwrap());
+    assert!(target.resize(Extent::new(700, 200)).unwrap());
+    assert!(target.resize(Extent::new(100, 200)).unwrap());
     assert_eq!(target.allocated_size(), Extent::new(256, 256));
     assert_eq!(target.size(), Extent::new(100, 200));
     assert!(matches!(
-        target.resize(&device, Extent::new(0, 10)),
+        target.resize(Extent::new(0, 10)),
         Err(GpuError::InvalidArgument(_))
     ));
 }
 
 #[test]
-fn renders_into_the_image_area_with_and_without_multisampling() {
+fn renders_into_the_image_area_in_every_attachment_mode() {
     let device = device();
-    for sample_count in [1, 4] {
+    let mut images = Vec::new();
+    for (sample_count, attachments, shared) in [
+        (1, ViewportAttachments::Shared, false),
+        (4, ViewportAttachments::PerViewport, false),
+        (4, ViewportAttachments::Shared, true),
+    ] {
         let desc = ViewportTargetDesc {
             sample_count,
+            attachments,
             ..Default::default()
         };
         let scene = Scene::new(&device, &desc);
         let target = ViewportTarget::new(&device, &desc, Extent::new(40, 24)).unwrap();
+        assert_eq!(target.shares_attachments(), shared);
         scene.render(&device, &target, None);
         let image = read_image(&device, &target);
         assert_eq!((image.width, image.height), (40, 24));
-        assert_eq!(pixel(&image, 4, 12), [255, 0, 0, 255], "{sample_count}");
-        assert_eq!(pixel(&image, 36, 12), [0, 255, 0, 255], "{sample_count}");
+        assert_eq!(pixel(&image, 4, 12), [255, 0, 0, 255], "{attachments:?}");
+        assert_eq!(pixel(&image, 36, 12), [0, 255, 0, 255], "{attachments:?}");
+        images.push(image);
+    }
+    assert_eq!(images[1], images[2]);
+}
+
+#[test]
+fn shared_attachments_grow_to_the_largest_target() {
+    let device = device();
+    let shared = ViewportTargetDesc {
+        attachments: ViewportAttachments::Shared,
+        ..Default::default()
+    };
+    let own = ViewportTargetDesc {
+        attachments: ViewportAttachments::PerViewport,
+        ..Default::default()
+    };
+    let scene = Scene::new(&device, &shared);
+    let sizes = [
+        Extent::new(40, 24),
+        Extent::new(300, 520),
+        Extent::new(64, 64),
+    ];
+    let targets: Vec<_> = sizes
+        .iter()
+        .map(|size| ViewportTarget::new(&device, &shared, *size).unwrap())
+        .collect();
+    for round in 0..2 {
+        for (target, size) in targets.iter().zip(sizes) {
+            scene.render(&device, target, None);
+            let reference = ViewportTarget::new(&device, &own, size).unwrap();
+            scene.render(&device, &reference, None);
+            assert_eq!(
+                read_image(&device, target),
+                read_image(&device, &reference),
+                "round {round}, {size:?}"
+            );
+        }
     }
 }
 
@@ -181,6 +227,7 @@ struct ViewportView {
     scene: Option<Scene>,
     target: Option<ViewportTarget>,
     size: Extent,
+    attachments: ViewportAttachments,
     ids: Vec<TextureId>,
     readback: Option<TextureData>,
     program: ShaderProgram,
@@ -191,11 +238,14 @@ impl Render for ViewportView {
         let device = self
             .device
             .get_or_insert_with(|| GpuDevice::for_window(window).unwrap());
-        let desc = ViewportTargetDesc::default();
+        let desc = ViewportTargetDesc {
+            attachments: self.attachments,
+            ..Default::default()
+        };
         let scene = self.scene.get_or_insert_with(|| Scene::new(device, &desc));
         let target = match &mut self.target {
             Some(target) => {
-                target.resize(device, self.size).unwrap();
+                target.resize(self.size).unwrap();
                 target
             }
             None => self
@@ -221,8 +271,7 @@ impl Render for ViewportView {
     }
 }
 
-#[test]
-fn window_shows_the_target_and_reimports_after_recreation() {
+fn window_shows_the_target_and_reimports_after_recreation(attachments: ViewportAttachments) {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::current_text_system(),
         Arc::new(()),
@@ -235,6 +284,7 @@ fn window_shows_the_target_and_reimports_after_recreation() {
                 scene: None,
                 target: None,
                 size: Extent::new(SIDE, SIDE),
+                attachments,
                 ids: Vec::new(),
                 readback: None,
                 program: ShaderProgram::new(COPY),
@@ -266,9 +316,19 @@ fn window_shows_the_target_and_reimports_after_recreation() {
                 assert_eq!(
                     image.get_pixel(x, y).0,
                     pixel(&readback, x, y),
-                    "{side}: {x},{y}"
+                    "{attachments:?} {side}: {x},{y}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn window_shows_a_target_with_its_own_attachments() {
+    window_shows_the_target_and_reimports_after_recreation(ViewportAttachments::PerViewport);
+}
+
+#[test]
+fn window_shows_a_target_with_shared_attachments() {
+    window_shows_the_target_and_reimports_after_recreation(ViewportAttachments::Shared);
 }

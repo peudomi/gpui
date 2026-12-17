@@ -15,6 +15,7 @@ fn unsupported<T>() -> Result<T, GpuError> {
     Err(GpuError::Unsupported(BACKEND))
 }
 
+#[derive(Clone)]
 pub(crate) struct Device {
     #[cfg(target_os = "windows")]
     _device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -179,6 +180,10 @@ impl Frame<'_> {
         _: &RenderPassDesc<'_>,
     ) -> Result<RenderPass<'_>, GpuError> {
         unsupported()
+    }
+
+    pub(crate) fn queue_key(&self) -> usize {
+        0
     }
 
     pub(crate) fn compute_pass(&mut self) -> Result<ComputePass<'_>, GpuError> {

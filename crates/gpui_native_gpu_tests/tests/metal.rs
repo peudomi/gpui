@@ -435,3 +435,124 @@ fn shaders_translate_at_runtime_without_binaries() {
         gpui_native_gpu::ShaderSource::runtime("mesh", include_str!("../shaders/mesh.wgsl"));
     assert!(device.create_shader(&runtime).is_ok());
 }
+
+const LOD: &str = "struct ShaderParams { lod: vec4<f32> }
+fn shade(input: ShadeInput) -> vec4<f32> {
+    return textureLoad(t0, vec2<i32>(input.local), i32(params.lod.x));
+}";
+
+struct MipView {
+    texture: Option<(GpuDevice, Texture, TextureId)>,
+    level: Option<TextureData>,
+    program: ShaderProgram,
+}
+
+impl Render for MipView {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if self.texture.is_none() {
+            let device = GpuDevice::for_window(window).unwrap();
+            let texture = device
+                .create_texture(&TextureDesc {
+                    mip_levels: 3,
+                    ..TextureDesc::new(
+                        Extent::new(SIDE * 2, SIDE * 2),
+                        TextureFormat::Rgba8Unorm,
+                        TextureUsage::SAMPLED | TextureUsage::RENDER_TARGET,
+                    )
+                })
+                .unwrap();
+            let texels: Vec<u8> = (0..SIDE * SIDE * 4)
+                .flat_map(|index| {
+                    let (x, y) = (index % (SIDE * 2), index / (SIDE * 2));
+                    [
+                        (x * 4) as u8,
+                        (y * 4) as u8,
+                        ((x / 2 + y / 2) % 2 * 255) as u8,
+                        255,
+                    ]
+                })
+                .collect();
+            let mut frame = device.begin_frame(window).unwrap();
+            frame
+                .write_texture(
+                    &texture,
+                    TextureRegion::whole(&texture),
+                    &texels,
+                    SIDE as usize * 8,
+                )
+                .unwrap();
+            frame.generate_mips(&texture).unwrap();
+            frame.submit().unwrap();
+            let id = texture.import(window).unwrap();
+            self.level = Some(
+                device
+                    .read_texture_blocking(
+                        &texture,
+                        TextureRegion {
+                            mip: 1,
+                            width: SIDE,
+                            height: SIDE,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+            );
+            self.texture = Some((device, texture, id));
+        }
+        let id = self.texture.as_ref().unwrap().2;
+        let program = self.program.clone();
+        let params: Vec<u8> = [1f32, 0., 0., 0.]
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                window
+                    .paint_shader(bounds, &program, &params, &[id])
+                    .unwrap();
+            },
+        )
+        .size_full()
+    }
+}
+
+#[test]
+fn imported_mipmapped_textures_show_the_level_a_shader_loads() {
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let window = cx
+        .open_window(size(px(SIDE as f32), px(SIDE as f32)), |_, cx| {
+            cx.new(|_| MipView {
+                texture: None,
+                level: None,
+                program: ShaderProgram::new(LOD),
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let image = cx.capture_screenshot(window.into()).unwrap();
+    let level = cx
+        .update_window(window.into(), |root, _, cx| {
+            root.downcast::<MipView>()
+                .unwrap()
+                .read(cx)
+                .level
+                .clone()
+                .unwrap()
+        })
+        .unwrap();
+    assert_ne!(level.bytes[..4], level.bytes[4..8]);
+    for y in 0..SIDE.min(image.height()) {
+        for x in 0..SIDE.min(image.width()) {
+            assert_eq!(
+                image.get_pixel(x, y).0,
+                pixel(&level, x, y),
+                "pixel {x},{y}"
+            );
+        }
+    }
+}

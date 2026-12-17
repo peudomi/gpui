@@ -20,18 +20,18 @@ mod backend;
 pub use read::ReadFuture;
 pub use shader::ShaderSource;
 pub use types::*;
-pub use viewport::{ViewportTarget, ViewportTargetDesc};
+pub use viewport::{ViewportAttachments, ViewportTarget, ViewportTargetDesc};
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 /// A GPU device shared with GPUI's renderer. Not `Send`: use it on the thread that paints.
-pub struct GpuDevice(backend::Device);
+pub struct GpuDevice(backend::Device, Rc<viewport::SharedCache>);
 
 impl GpuDevice {
     /// The device `window` renders with.
     #[cfg(feature = "gpui")]
     pub fn for_window(window: &gpui::Window) -> Result<Self, GpuError> {
-        backend::Device::for_window(window).map(Self)
+        backend::Device::for_window(window).map(Self::wrap)
     }
 
     /// Wraps a Metal device. `queue` serves reads and frames not tied to a window.
@@ -42,7 +42,7 @@ impl GpuDevice {
             objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandQueue>,
         >,
     ) -> Result<Self, GpuError> {
-        backend::Device::from_raw(device, queue).map(Self)
+        backend::Device::from_raw(device, queue).map(Self::wrap)
     }
 
     /// Wraps a Direct3D 11 device.
@@ -50,7 +50,19 @@ impl GpuDevice {
     pub fn from_raw(
         device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     ) -> Result<Self, GpuError> {
-        backend::Device::from_raw(device).map(Self)
+        backend::Device::from_raw(device).map(Self::wrap)
+    }
+
+    fn wrap(device: backend::Device) -> Self {
+        Self(device, Rc::default())
+    }
+
+    pub(crate) fn share(&self) -> Self {
+        Self(self.0.clone(), self.1.clone())
+    }
+
+    pub(crate) fn shared_attachments(&self) -> &viewport::SharedCache {
+        &self.1
     }
 
     /// Size and alignment limits.
@@ -160,7 +172,9 @@ impl GpuDevice {
         }
     }
 
-    /// Changes when the device was lost and every resource must be created again.
+    /// Changes when the device was lost and every resource must be created again. On Metal it
+    /// changes once a submitted frame fails because the GPU was removed; frames and reads then
+    /// fail with [`GpuError::DeviceLost`].
     pub fn generation(&self) -> u64 {
         self.0.generation()
     }
@@ -313,6 +327,10 @@ impl Frame<'_> {
     pub fn render_pass(&mut self, desc: &RenderPassDesc<'_>) -> Result<RenderPass<'_>, GpuError> {
         desc.validate()?;
         self.0.render_pass(desc).map(RenderPass)
+    }
+
+    pub(crate) fn queue_key(&self) -> usize {
+        self.0.queue_key()
     }
 
     /// Starts a compute pass. It ends when the returned pass is dropped.

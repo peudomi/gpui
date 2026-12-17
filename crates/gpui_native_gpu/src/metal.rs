@@ -30,7 +30,10 @@ use std::{
     ops::Range,
     ptr::{self, NonNull},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type MtlDevice = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -60,6 +63,12 @@ fn command_status(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), G
             "Metal: a command buffer failed: {:?}",
             error.map(|error| error.localizedDescription().to_string())
         ))),
+    }
+}
+
+fn mark_lost(error: &GpuError, lost: &AtomicBool) {
+    if matches!(error, GpuError::DeviceLost) {
+        lost.store(true, Ordering::Relaxed);
     }
 }
 
@@ -254,8 +263,10 @@ struct DeviceInner {
     memoryless: bool,
     read_write_tier: MTLReadWriteTextureTier,
     staging: Staging,
+    lost: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Device(Rc<DeviceInner>);
 
 impl Device {
@@ -282,6 +293,7 @@ impl Device {
             memoryless,
             read_write_tier,
             staging: Staging::default(),
+            lost: Arc::default(),
         })))
     }
 
@@ -304,7 +316,18 @@ impl Device {
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        0
+        u64::from(self.is_lost())
+    }
+
+    fn is_lost(&self) -> bool {
+        self.0.lost.load(Ordering::Relaxed)
+    }
+
+    fn frame(&self, queue: MtlQueue) -> Result<Frame<'_>, GpuError> {
+        if self.is_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        Frame::new(queue, self.0.staging.clone(), self.0.lost.clone())
     }
 
     pub(crate) fn create_texture(&self, desc: &TextureDesc<'_>) -> Result<Texture, GpuError> {
@@ -614,14 +637,14 @@ impl Device {
                 ) {
                     return Err(GpuError::DeviceMismatch);
                 }
-                Frame::new(queue, self.0.staging.clone())
+                self.frame(queue)
             }
             _ => Err(GpuError::NoContext),
         }
     }
 
     pub(crate) fn begin_default_frame(&self) -> Result<Frame<'_>, GpuError> {
-        Frame::new(self.0.default_queue.clone(), self.0.staging.clone())
+        self.frame(self.0.default_queue.clone())
     }
 
     fn queue_for(&self, texture: &Texture) -> MtlQueue {
@@ -634,7 +657,7 @@ impl Device {
 
     pub(crate) fn read_texture(&self, texture: &Texture, region: TextureRegion) -> ReadFuture {
         let read = || {
-            let mut frame = Frame::new(self.queue_for(texture), self.0.staging.clone())?;
+            let mut frame = self.frame(self.queue_for(texture))?;
             let future = frame.read_texture(texture, region);
             frame.submit()?;
             Ok(future)
@@ -647,12 +670,12 @@ impl Device {
         texture: &Texture,
         region: TextureRegion,
     ) -> Result<TextureData, GpuError> {
-        let mut frame = Frame::new(self.queue_for(texture), self.0.staging.clone())?;
+        let mut frame = self.frame(self.queue_for(texture))?;
         let read = frame.encode_read(texture, region)?;
         let command_buffer = frame.finish()?;
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
-        command_status(&command_buffer)?;
+        command_status(&command_buffer).inspect_err(|error| mark_lost(error, &self.0.lost))?;
         Ok(read.data())
     }
 }
@@ -796,6 +819,7 @@ pub(crate) struct Frame<'a> {
     blit: Option<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>>,
     reads: Vec<(PendingRead, ReadCompleter)>,
     staging: Staging,
+    lost: Arc<AtomicBool>,
     _device: PhantomData<&'a Device>,
 }
 
@@ -806,7 +830,7 @@ impl Drop for Frame<'_> {
 }
 
 impl Frame<'_> {
-    fn new(queue: MtlQueue, staging: Staging) -> Result<Self, GpuError> {
+    fn new(queue: MtlQueue, staging: Staging, lost: Arc<AtomicBool>) -> Result<Self, GpuError> {
         let command_buffer = queue
             .commandBuffer()
             .ok_or_else(backend_error("creating a command buffer"))?;
@@ -816,8 +840,13 @@ impl Frame<'_> {
             blit: None,
             reads: Vec::new(),
             staging,
+            lost,
             _device: PhantomData,
         })
+    }
+
+    pub(crate) fn queue_key(&self) -> usize {
+        ptr::from_ref(&*self.queue).addr()
     }
 
     fn claim_texture(&self, texture: &Texture) -> Result<(), GpuError> {
@@ -1103,27 +1132,25 @@ impl Frame<'_> {
     }
 
     pub(crate) fn submit(mut self) -> Result<(), GpuError> {
-        let reads = std::mem::take(&mut self.reads);
+        let reads = Cell::new(Some(std::mem::take(&mut self.reads)));
+        let lost = self.lost.clone();
         let command_buffer = self.finish()?;
-        if !reads.is_empty() {
-            let reads = Cell::new(Some(reads));
-            let block = RcBlock::new(
-                move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                    let Some(reads) = reads.take() else {
-                        return;
-                    };
-                    // SAFETY: Metal passes the command buffer that just completed.
-                    let status = command_status(unsafe { buffer.as_ref() });
-                    for (read, completer) in reads {
-                        completer.complete(status.clone().map(|()| read.data()));
-                    }
-                },
-            );
-            // SAFETY: Metal copies the block and calls it once, on any thread, after the
-            // buffer completes. Its captures are owned and the completers are thread-safe.
-            unsafe {
-                command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
-            }
+        let block = RcBlock::new(
+            move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes the command buffer that just completed.
+                let status = command_status(unsafe { buffer.as_ref() });
+                if let Err(error) = &status {
+                    mark_lost(error, &lost);
+                }
+                for (read, completer) in reads.take().into_iter().flatten() {
+                    completer.complete(status.clone().map(|()| read.data()));
+                }
+            },
+        );
+        // SAFETY: Metal copies the block and calls it once, on any thread, after the buffer
+        // completes. Its captures are owned, and the completers and flag are thread-safe.
+        unsafe {
+            command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
         }
         command_buffer.commit();
         Ok(())
@@ -1541,6 +1568,18 @@ mod tests {
             .unwrap();
         let lengths: Vec<_> = pooled(&device).iter().map(|(length, _)| *length).collect();
         assert_eq!(lengths, [MIN_STAGING_BYTES, 1 << 20]);
+    }
+
+    #[test]
+    fn a_lost_device_changes_generation_and_refuses_work() {
+        let device = device();
+        assert_eq!(device.generation(), 0);
+        device.0.lost.store(true, Ordering::Relaxed);
+        assert_eq!(device.generation(), 1);
+        assert!(matches!(
+            device.begin_default_frame(),
+            Err(GpuError::DeviceLost)
+        ));
     }
 
     #[test]
