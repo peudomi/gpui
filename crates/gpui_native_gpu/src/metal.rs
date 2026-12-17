@@ -25,10 +25,12 @@ use objc2_metal::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     marker::PhantomData,
     ops::Range,
     ptr::{self, NonNull},
     rc::Rc,
+    sync::{Arc, Mutex},
 };
 
 type MtlDevice = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -39,6 +41,8 @@ type MtlCommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
 const MAX_TEXTURE_DIMENSION: u32 = 16384;
 const UNIFORM_OFFSET_ALIGNMENT: u64 = 256;
+const MIN_STAGING_BYTES: usize = 64 << 10;
+const STAGING_POOL_BYTES: usize = 64 << 20;
 
 fn backend_error(context: &str) -> impl FnOnce() -> GpuError + '_ {
     move || GpuError::Backend(format!("Metal: {context} failed"))
@@ -132,6 +136,16 @@ fn texture_binding(
             entry.kind, texture.desc.format, texture.desc.usage
         )));
     }
+    if entry.arrayed != (texture.desc.array_layers > 1) {
+        return Err(GpuError::InvalidArgument(format!(
+            "@binding({binding}) takes {} texture; arrays have more than one layer",
+            if entry.arrayed {
+                "an array"
+            } else {
+                "a single-layer"
+            }
+        )));
+    }
     Ok(entry)
 }
 
@@ -147,11 +161,99 @@ fn claim(last_queue: &RefCell<Option<MtlQueue>>, queue: &MtlQueue) -> Result<(),
     }
 }
 
+#[derive(Default)]
+struct StagingPool {
+    free: VecDeque<MtlBuffer>,
+    bytes: usize,
+}
+
+#[derive(Clone, Default)]
+struct Staging(Arc<Mutex<StagingPool>>);
+
+impl Staging {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StagingPool> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn take(
+        &self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        length: usize,
+    ) -> Result<StagingBuffer, GpuError> {
+        let reused = {
+            let mut pool = self.lock();
+            let fits = |buffer: &MtlBuffer| {
+                (length..=length.max(MIN_STAGING_BYTES) * 2).contains(&buffer.length())
+            };
+            let best = pool
+                .free
+                .iter()
+                .enumerate()
+                .filter(|(_, buffer)| fits(buffer))
+                .min_by_key(|(_, buffer)| buffer.length())
+                .map(|(index, _)| index);
+            best.and_then(|index| pool.free.remove(index))
+                .inspect(|buffer| {
+                    pool.bytes -= buffer.length();
+                })
+        };
+        let buffer = match reused {
+            Some(buffer) => buffer,
+            None => device
+                .newBufferWithLength_options(
+                    length.next_power_of_two().max(MIN_STAGING_BYTES),
+                    MTLResourceOptions::StorageModeShared,
+                )
+                .ok_or_else(backend_error("creating a read buffer"))?,
+        };
+        Ok(StagingBuffer {
+            buffer: Some(buffer),
+            pool: self.clone(),
+        })
+    }
+
+    fn give_back(&self, buffer: MtlBuffer) {
+        let length = buffer.length();
+        if length > STAGING_POOL_BYTES {
+            return;
+        }
+        let mut pool = self.lock();
+        while pool.bytes + length > STAGING_POOL_BYTES {
+            let Some(oldest) = pool.free.pop_front() else {
+                break;
+            };
+            pool.bytes -= oldest.length();
+        }
+        pool.bytes += length;
+        pool.free.push_back(buffer);
+    }
+}
+
+struct StagingBuffer {
+    buffer: Option<MtlBuffer>,
+    pool: Staging,
+}
+
+impl StagingBuffer {
+    fn raw(&self) -> &MtlBuffer {
+        self.buffer.as_ref().expect("held until dropped")
+    }
+}
+
+impl Drop for StagingBuffer {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            self.pool.give_back(buffer);
+        }
+    }
+}
+
 struct DeviceInner {
     device: MtlDevice,
     default_queue: MtlQueue,
     memoryless: bool,
-    read_write_textures: bool,
+    read_write_tier: MTLReadWriteTextureTier,
+    staging: Staging,
 }
 
 pub(crate) struct Device(Rc<DeviceInner>);
@@ -173,13 +275,13 @@ impl Device {
             return Err(GpuError::DeviceMismatch);
         }
         let memoryless = !cfg!(target_abi = "sim") && device.supportsFamily(MTLGPUFamily::Apple2);
-        let read_write_textures =
-            device.readWriteTextureSupport() == MTLReadWriteTextureTier::Tier2;
+        let read_write_tier = device.readWriteTextureSupport();
         Ok(Self(Rc::new(DeviceInner {
             device,
             default_queue: queue,
             memoryless,
-            read_write_textures,
+            read_write_tier,
+            staging: Staging::default(),
         })))
     }
 
@@ -197,7 +299,7 @@ impl Device {
         Capabilities {
             compute: true,
             transient_attachments: self.0.memoryless,
-            read_write_storage_textures: self.0.read_write_textures,
+            read_write_storage_textures: self.0.read_write_tier == MTLReadWriteTextureTier::Tier2,
         }
     }
 
@@ -316,7 +418,12 @@ impl Device {
             message,
         };
         let parsed = ParsedShader::new(source.name, source.wgsl).map_err(shader_error)?;
-        if parsed.uses_read_write_storage_textures() && !self.0.read_write_textures {
+        let tier = self.0.read_write_tier;
+        let supported = |format| match format {
+            TextureFormat::R32Float => tier != MTLReadWriteTextureTier::TierNone,
+            _ => tier == MTLReadWriteTextureTier::Tier2,
+        };
+        if !parsed.read_write_storage_formats().all(supported) {
             return Err(GpuError::Unsupported("read-write storage textures"));
         }
         let (msl, names) = parsed.to_msl().map_err(shader_error)?;
@@ -507,14 +614,14 @@ impl Device {
                 ) {
                     return Err(GpuError::DeviceMismatch);
                 }
-                Frame::new(queue)
+                Frame::new(queue, self.0.staging.clone())
             }
             _ => Err(GpuError::NoContext),
         }
     }
 
     pub(crate) fn begin_default_frame(&self) -> Result<Frame<'_>, GpuError> {
-        Frame::new(self.0.default_queue.clone())
+        Frame::new(self.0.default_queue.clone(), self.0.staging.clone())
     }
 
     fn queue_for(&self, texture: &Texture) -> MtlQueue {
@@ -527,7 +634,7 @@ impl Device {
 
     pub(crate) fn read_texture(&self, texture: &Texture, region: TextureRegion) -> ReadFuture {
         let read = || {
-            let mut frame = Frame::new(self.queue_for(texture))?;
+            let mut frame = Frame::new(self.queue_for(texture), self.0.staging.clone())?;
             let future = frame.read_texture(texture, region);
             frame.submit()?;
             Ok(future)
@@ -540,7 +647,7 @@ impl Device {
         texture: &Texture,
         region: TextureRegion,
     ) -> Result<TextureData, GpuError> {
-        let mut frame = Frame::new(self.queue_for(texture))?;
+        let mut frame = Frame::new(self.queue_for(texture), self.0.staging.clone())?;
         let read = frame.encode_read(texture, region)?;
         let command_buffer = frame.finish()?;
         command_buffer.commit();
@@ -660,7 +767,7 @@ struct ComputeInner {
 pub(crate) struct ComputePipeline(Rc<ComputeInner>);
 
 struct PendingRead {
-    staging: MtlBuffer,
+    staging: StagingBuffer,
     width: u32,
     height: u32,
     format: TextureFormat,
@@ -671,7 +778,7 @@ impl PendingRead {
         let length = self.width as usize * self.height as usize * self.format.bytes_per_texel();
         // SAFETY: The copy into the shared buffer finished and it holds `length` packed bytes.
         let bytes = unsafe {
-            std::slice::from_raw_parts(self.staging.contents().as_ptr().cast::<u8>(), length)
+            std::slice::from_raw_parts(self.staging.raw().contents().as_ptr().cast::<u8>(), length)
                 .to_vec()
         };
         TextureData {
@@ -688,6 +795,7 @@ pub(crate) struct Frame<'a> {
     command_buffer: MtlCommandBuffer,
     blit: Option<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>>,
     reads: Vec<(PendingRead, ReadCompleter)>,
+    staging: Staging,
     _device: PhantomData<&'a Device>,
 }
 
@@ -698,7 +806,7 @@ impl Drop for Frame<'_> {
 }
 
 impl Frame<'_> {
-    fn new(queue: MtlQueue) -> Result<Self, GpuError> {
+    fn new(queue: MtlQueue, staging: Staging) -> Result<Self, GpuError> {
         let command_buffer = queue
             .commandBuffer()
             .ok_or_else(backend_error("creating a command buffer"))?;
@@ -707,6 +815,7 @@ impl Frame<'_> {
             command_buffer,
             blit: None,
             reads: Vec::new(),
+            staging,
             _device: PhantomData,
         })
     }
@@ -740,11 +849,7 @@ impl Frame<'_> {
         self.claim_texture(texture)?;
         let row = region.width as usize * texture.desc.format.bytes_per_texel();
         let length = row * region.height as usize;
-        let staging = self
-            .command_buffer
-            .device()
-            .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
-            .ok_or_else(backend_error("creating a read buffer"))?;
+        let staging = self.staging.take(&self.command_buffer.device(), length)?;
         let blit = self.blit()?;
         // SAFETY: The region lies within the texture and the buffer holds `height` packed rows.
         unsafe {
@@ -754,7 +859,7 @@ impl Frame<'_> {
                 region.mip as usize,
                 origin(region),
                 size(region),
-                &staging,
+                staging.raw(),
                 0,
                 row,
                 length,
@@ -1334,5 +1439,120 @@ fn compare_function(compare: CompareFunction) -> MTLCompareFunction {
         CompareFunction::LessEqual => MTLCompareFunction::LessEqual,
         CompareFunction::Greater => MTLCompareFunction::Greater,
         CompareFunction::GreaterEqual => MTLCompareFunction::GreaterEqual,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Extent, TextureDesc};
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    fn device() -> Device {
+        let device = objc2_metal::MTLCreateSystemDefaultDevice().expect("a Metal device");
+        let queue = device.newCommandQueue().expect("a command queue");
+        Device::from_raw(device, queue).unwrap()
+    }
+
+    fn pooled(device: &Device) -> Vec<(usize, usize)> {
+        device
+            .0
+            .staging
+            .lock()
+            .free
+            .iter()
+            .map(|buffer| (buffer.length(), ptr::from_ref(&**buffer).addr()))
+            .collect()
+    }
+
+    fn wait(future: ReadFuture) -> Result<TextureData, GpuError> {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn reads_reuse_staging_buffers() {
+        let device = device();
+        let texture = device
+            .create_texture(&TextureDesc::new(
+                Extent::new(64, 64),
+                TextureFormat::Rgba8Unorm,
+                TextureUsage::SAMPLED,
+            ))
+            .unwrap();
+        let region = TextureRegion {
+            width: 64,
+            height: 64,
+            ..Default::default()
+        };
+
+        device.read_texture_blocking(&texture, region).unwrap();
+        let first = pooled(&device);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, MIN_STAGING_BYTES);
+        wait(device.read_texture(&texture, region)).unwrap();
+        assert_eq!(pooled(&device), first);
+
+        let mut frame = device.begin_default_frame().unwrap();
+        let dropped = frame.read_texture(&texture, region);
+        assert!(pooled(&device).is_empty());
+        drop(frame);
+        assert!(matches!(wait(dropped), Err(GpuError::Dropped)));
+        assert_eq!(pooled(&device), first);
+
+        let canceled = device.read_texture(&texture, region);
+        drop(canceled);
+        let start = std::time::Instant::now();
+        while pooled(&device).is_empty() {
+            assert!(
+                start.elapsed().as_secs() < 5,
+                "the canceled read kept its buffer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(pooled(&device), first);
+
+        let large = device
+            .create_texture(&TextureDesc::new(
+                Extent::new(512, 512),
+                TextureFormat::Rgba8Unorm,
+                TextureUsage::SAMPLED,
+            ))
+            .unwrap();
+        device
+            .read_texture_blocking(
+                &large,
+                TextureRegion {
+                    width: 512,
+                    height: 512,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let lengths: Vec<_> = pooled(&device).iter().map(|(length, _)| *length).collect();
+        assert_eq!(lengths, [MIN_STAGING_BYTES, 1 << 20]);
+    }
+
+    #[test]
+    fn the_pool_keeps_at_most_its_budget() {
+        let staging = Staging::default();
+        let device = objc2_metal::MTLCreateSystemDefaultDevice().unwrap();
+        let held: Vec<_> = (0..5)
+            .map(|_| staging.take(&device, STAGING_POOL_BYTES / 4).unwrap())
+            .collect();
+        drop(held);
+        let pool = staging.lock();
+        assert_eq!(pool.free.len(), 4);
+        assert_eq!(pool.bytes, STAGING_POOL_BYTES);
     }
 }

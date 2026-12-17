@@ -6,12 +6,14 @@ with `Texture::import`, and draw them with `Window::paint_shader`, without
 copying pixels through the CPU.
 
 It covers render pipelines with several color targets, depth and 4x MSAA,
-compute pipelines with storage buffers and storage textures (read-write where
+compute pipelines with storage buffers and 2D or 2D array storage textures
+(read-write `R32Float` on every device, other formats where
 `Capabilities::read_write_storage_textures` says so), and texture reads:
 `GpuDevice::read_texture_blocking`, and `ReadFuture`s from
 `GpuDevice::read_texture` and `Frame::read_texture` that finish when the GPU
 has copied the texels, even while no window draws. Read results keep the
-texture's format with packed rows, top to bottom.
+texture's format with packed rows, top to bottom. The copy buffers of reads are pooled
+and reused, up to 64 MiB per device.
 
 | Platform | Backend |
 | --- | --- |

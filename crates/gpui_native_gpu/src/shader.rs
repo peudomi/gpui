@@ -69,6 +69,7 @@ pub(crate) struct Binding {
     pub(crate) vertex: bool,
     pub(crate) fragment: bool,
     pub(crate) compute: bool,
+    pub(crate) arrayed: bool,
 }
 
 pub(crate) struct ParsedShader {
@@ -127,16 +128,16 @@ impl ParsedShader {
         Ok(size)
     }
 
-    pub(crate) fn uses_read_write_storage_textures(&self) -> bool {
-        self.bindings.iter().any(|binding| {
-            matches!(
-                binding.kind,
+    pub(crate) fn read_write_storage_formats(&self) -> impl Iterator<Item = TextureFormat> + '_ {
+        self.bindings
+            .iter()
+            .filter_map(|binding| match binding.kind {
                 BindingKind::StorageTexture {
+                    format,
                     read_write: true,
-                    ..
-                }
-            )
-        })
+                } => Some(format),
+                _ => None,
+            })
     }
 
     #[cfg(any(target_os = "macos", target_os = "ios", feature = "build"))]
@@ -327,10 +328,15 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
             }
             AddressSpace::Handle => match module.types[global.ty].inner {
                 naga::TypeInner::Sampler { .. } => BindingKind::Sampler,
+                naga::TypeInner::Image { dim, .. } if dim != naga::ImageDimension::D2 => {
+                    return Err(format!(
+                        "{}: only 2D textures are supported",
+                        global.name.as_deref().unwrap_or("binding")
+                    ));
+                }
                 naga::TypeInner::Image {
                     class: naga::ImageClass::Storage { format, access },
-                    dim: naga::ImageDimension::D2,
-                    arrayed: false,
+                    ..
                 } => BindingKind::StorageTexture {
                     format: storage_format(format).ok_or_else(|| {
                         format!(
@@ -340,15 +346,6 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
                     })?,
                     read_write: access.contains(StorageAccess::LOAD | StorageAccess::STORE),
                 },
-                naga::TypeInner::Image {
-                    class: naga::ImageClass::Storage { .. },
-                    ..
-                } => {
-                    return Err(format!(
-                        "{}: storage textures are 2D and not arrayed",
-                        global.name.as_deref().unwrap_or("binding")
-                    ));
-                }
                 naga::TypeInner::Image { .. } => BindingKind::Texture,
                 _ => return Err("unsupported handle binding".into()),
             },
@@ -371,6 +368,10 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
             vertex: used_by(ShaderStage::Vertex),
             fragment: used_by(ShaderStage::Fragment),
             compute: used_by(ShaderStage::Compute),
+            arrayed: matches!(
+                module.types[global.ty].inner,
+                naga::TypeInner::Image { arrayed: true, .. }
+            ),
         });
     }
     bindings.sort_by_key(|binding| binding.binding);
@@ -485,7 +486,10 @@ mod tests {
         assert_eq!(shader.workgroup_size("blend").unwrap(), [16, 16, 1]);
         assert!(shader.workgroup_size("too_big").is_err());
         assert!(shader.workgroup_size("missing").is_err());
-        assert!(shader.uses_read_write_storage_textures());
+        assert_eq!(
+            shader.read_write_storage_formats().collect::<Vec<_>>(),
+            [TextureFormat::Rgba16Float]
+        );
         let canvas = shader.binding(0).unwrap();
         assert!(canvas.compute && !canvas.fragment);
         assert_eq!(

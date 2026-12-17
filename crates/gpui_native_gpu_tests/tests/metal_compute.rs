@@ -303,3 +303,74 @@ fn reads_follow_submission() {
         Some(Err(GpuError::InvalidArgument(_)))
     ));
 }
+
+#[test]
+fn array_storage_textures_update_each_layer() {
+    let device = device();
+    let shader = device.create_shader(&COMPUTE).unwrap();
+    let add_layer = device
+        .create_compute_pipeline(&ComputePipelineDesc {
+            label: None,
+            shader: &shader,
+            entry: "add_layer",
+        })
+        .unwrap();
+    let layers = device
+        .create_texture(&TextureDesc {
+            array_layers: 3,
+            ..TextureDesc::new(
+                Extent::new(SIDE, SIDE),
+                TextureFormat::R32Float,
+                TextureUsage::STORAGE,
+            )
+        })
+        .unwrap();
+    let single = texture(&device, TextureFormat::R32Float, TextureUsage::STORAGE);
+    let base: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|index| (index as f32).to_ne_bytes())
+        .collect();
+
+    let mut frame = device.begin_frame_on_default_queue().unwrap();
+    for layer in 0..3 {
+        frame
+            .write_texture(
+                &layers,
+                TextureRegion {
+                    layer,
+                    ..TextureRegion::whole(&layers)
+                },
+                &base,
+                SIDE as usize * 4,
+            )
+            .unwrap();
+    }
+    {
+        let mut pass = frame.compute_pass().unwrap();
+        pass.set_pipeline(&add_layer).unwrap();
+        assert!(matches!(
+            pass.set_texture(5, &single),
+            Err(GpuError::InvalidArgument(_))
+        ));
+        pass.set_texture(5, &layers).unwrap();
+        pass.dispatch([SIDE / 8, SIDE / 8, 3]).unwrap();
+    }
+    let reads: Vec<_> = (0..3)
+        .map(|layer| {
+            frame.read_texture(
+                &layers,
+                TextureRegion {
+                    layer,
+                    ..TextureRegion::whole(&layers)
+                },
+            )
+        })
+        .collect();
+    frame.submit().unwrap();
+
+    for (layer, read) in reads.into_iter().enumerate() {
+        let expected: Vec<u8> = (0..SIDE * SIDE)
+            .flat_map(|index| (index as f32 + layer as f32 + 1.).to_ne_bytes())
+            .collect();
+        assert_eq!(block_on(read).unwrap().bytes, expected, "layer {layer}");
+    }
+}

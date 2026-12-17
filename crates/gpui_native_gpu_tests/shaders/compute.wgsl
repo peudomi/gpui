@@ -21,3 +21,11 @@ fn double(@builtin(global_invocation_id) id: vec3<u32>) {
     let texel = textureLoad(canvas, vec2<i32>(id.xy));
     textureStore(canvas, vec2<i32>(id.xy), texel * 2.0);
 }
+
+@group(0) @binding(5) var layers: texture_storage_2d_array<r32float, read_write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn add_layer(@builtin(global_invocation_id) id: vec3<u32>) {
+    let texel = textureLoad(layers, vec2<i32>(id.xy), i32(id.z));
+    textureStore(layers, vec2<i32>(id.xy), i32(id.z), texel + vec4<f32>(f32(id.z + 1u)));
+}

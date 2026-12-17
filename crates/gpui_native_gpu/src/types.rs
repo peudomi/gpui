@@ -707,7 +707,8 @@ pub struct Capabilities {
     pub compute: bool,
     /// Transient attachments take no memory.
     pub transient_attachments: bool,
-    /// Shaders can both read and write a storage texture.
+    /// Shaders can both read and write storage textures of every storage format. `R32Float`
+    /// alone may be read-write without it.
     pub read_write_storage_textures: bool,
 }
 
