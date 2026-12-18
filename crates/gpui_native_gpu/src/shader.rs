@@ -70,12 +70,20 @@ pub(crate) struct Binding {
     pub(crate) fragment: bool,
     pub(crate) compute: bool,
     pub(crate) arrayed: bool,
+    pub(crate) size_index: Option<u32>,
 }
 
 pub(crate) struct ParsedShader {
     pub(crate) module: naga::Module,
     pub(crate) info: ModuleInfo,
     pub(crate) bindings: Vec<Binding>,
+    pub(crate) sizes: Option<BufferSizes>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BufferSizes {
+    pub(crate) metal_slot: u32,
+    pub(crate) count: u32,
 }
 
 impl ParsedShader {
@@ -85,11 +93,12 @@ impl ParsedShader {
         let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
             .validate(&module)
             .map_err(|error| error.emit_to_string_with_path(wgsl, name))?;
-        let bindings = assign_bindings(&module, &info)?;
+        let (bindings, sizes) = assign_bindings(&module, &info)?;
         Ok(Self {
             module,
             info,
             bindings,
+            sizes,
         })
     }
 
@@ -126,6 +135,33 @@ impl ParsedShader {
             ));
         }
         Ok(size)
+    }
+
+    pub(crate) fn workgroup_memory(&self, entry: &str) -> Vec<u64> {
+        let Some(index) = self
+            .module
+            .entry_points
+            .iter()
+            .position(|point| point.name == entry)
+        else {
+            return Vec::new();
+        };
+        let used = self.info.get_entry_point(index);
+        self.module
+            .global_variables
+            .iter()
+            .filter(|(handle, global)| {
+                global.space == AddressSpace::WorkGroup && !used[*handle].is_empty()
+            })
+            .map(|(_, global)| {
+                u64::from(
+                    self.module.types[global.ty]
+                        .inner
+                        .size(self.module.to_ctx()),
+                )
+                .next_multiple_of(16)
+            })
+            .collect()
     }
 
     pub(crate) fn read_write_storage_formats(&self) -> impl Iterator<Item = TextureFormat> + '_ {
@@ -166,7 +202,7 @@ impl ParsedShader {
         let entry_resources = msl::EntryPointResources {
             resources,
             immediates_buffer: None,
-            sizes_buffer: None,
+            sizes_buffer: self.sizes.map(|sizes| sizes.metal_slot as u8),
         };
         let options = msl::Options {
             lang_version: (2, 4),
@@ -301,8 +337,12 @@ fn resource(binding: u32) -> ResourceBinding {
     ResourceBinding { group: 0, binding }
 }
 
-fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Binding>, String> {
+fn assign_bindings(
+    module: &naga::Module,
+    info: &ModuleInfo,
+) -> Result<(Vec<Binding>, Option<BufferSizes>), String> {
     let mut bindings = Vec::new();
+    let mut sized = 0;
     for (handle, global) in module.global_variables.iter() {
         let Some(resource) = &global.binding else {
             continue;
@@ -315,17 +355,9 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
         }
         let kind = match global.space {
             AddressSpace::Uniform => BindingKind::Uniform,
-            AddressSpace::Storage { access } => {
-                if is_runtime_sized(module, global.ty) {
-                    return Err(format!(
-                        "{}: runtime-sized arrays are not supported",
-                        global.name.as_deref().unwrap_or("binding")
-                    ));
-                }
-                BindingKind::Storage {
-                    writable: access.contains(StorageAccess::STORE),
-                }
-            }
+            AddressSpace::Storage { access } => BindingKind::Storage {
+                writable: access.contains(StorageAccess::STORE),
+            },
             AddressSpace::Handle => match module.types[global.ty].inner {
                 naga::TypeInner::Sampler { .. } => BindingKind::Sampler,
                 naga::TypeInner::Image { dim, .. } if dim != naga::ImageDimension::D2 => {
@@ -372,6 +404,13 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
                 module.types[global.ty].inner,
                 naga::TypeInner::Image { arrayed: true, .. }
             ),
+            size_index: module.types[global.ty]
+                .inner
+                .needs_host_buffer_byte_size(&module.types)
+                .then(|| {
+                    sized += 1;
+                    sized - 1
+                }),
         });
     }
     bindings.sort_by_key(|binding| binding.binding);
@@ -395,13 +434,17 @@ fn assign_bindings(module: &naga::Module, info: &ModuleInfo) -> Result<Vec<Bindi
         binding.hlsl_register = hlsl[hlsl_class];
         hlsl[hlsl_class] += 1;
     }
-    if metal[0] > VERTEX_BUFFER_TOP + 1 - MAX_VERTEX_BUFFERS {
+    let sizes = (sized > 0).then(|| BufferSizes {
+        metal_slot: metal[0],
+        count: sized,
+    });
+    let used = metal[0] + u32::from(sizes.is_some());
+    if used > VERTEX_BUFFER_TOP + 1 - MAX_VERTEX_BUFFERS {
         return Err(format!(
-            "{} buffer bindings leave no room for vertex buffers",
-            metal[0]
+            "{used} buffer bindings, counting array lengths, leave no room for vertex buffers"
         ));
     }
-    Ok(bindings)
+    Ok((bindings, sizes))
 }
 
 fn storage_format(format: naga::StorageFormat) -> Option<TextureFormat> {
@@ -412,16 +455,6 @@ fn storage_format(format: naga::StorageFormat) -> Option<TextureFormat> {
         naga::StorageFormat::Rgba32Float => TextureFormat::Rgba32Float,
         _ => return None,
     })
-}
-
-fn is_runtime_sized(module: &naga::Module, ty: naga::Handle<naga::Type>) -> bool {
-    match &module.types[ty].inner {
-        naga::TypeInner::Array { size, .. } => *size == naga::ArraySize::Dynamic,
-        naga::TypeInner::Struct { members, .. } => members
-            .last()
-            .is_some_and(|member| is_runtime_sized(module, member.ty)),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -536,5 +569,32 @@ mod tests {
         assert!(msl.contains("[[buffer(1)]]"), "{msl}");
         assert!(msl.contains("[[sampler(0)]]"), "{msl}");
         assert_eq!(names.len(), 2);
+    }
+
+    const SIZED: &str = "
+        var<workgroup> tile: array<u32, 5>;
+        @group(0) @binding(0) var<storage, read> input: array<u32>;
+        @group(0) @binding(1) var<uniform> scale: vec4<u32>;
+        @compute @workgroup_size(5)
+        fn main(@builtin(local_invocation_index) i: u32) {
+            tile[i] = input[i] * scale.x + arrayLength(&input);
+        }
+    ";
+
+    #[test]
+    fn reflects_workgroup_memory_and_array_lengths() {
+        let shader = ParsedShader::new("test", SIZED).unwrap();
+        assert_eq!(shader.workgroup_memory("main"), vec![32]);
+        assert_eq!(shader.binding(0).unwrap().size_index, Some(0));
+        assert_eq!(shader.binding(1).unwrap().size_index, None);
+        let sizes = shader.sizes.unwrap();
+        assert_eq!((sizes.metal_slot, sizes.count), (2, 1));
+    }
+
+    #[cfg(any(target_os = "windows", feature = "build"))]
+    #[test]
+    fn hlsl_translates_runtime_sized_arrays() {
+        let (hlsl, _) = ParsedShader::new("test", SIZED).unwrap().to_hlsl().unwrap();
+        assert!(hlsl.contains("GetDimensions"), "{hlsl}");
     }
 }

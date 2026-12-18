@@ -669,3 +669,56 @@ fn texture_writes_accept_any_row_stride() {
         assert_eq!(read.bytes, expected, "stride {stride}");
     }
 }
+
+struct QueueView {
+    captured: Option<(GpuDevice, gpui_native_gpu::Queue)>,
+}
+
+impl Render for QueueView {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if self.captured.is_none() {
+            let device = GpuDevice::for_window(window).unwrap();
+            let queue = device.window_queue(window).unwrap();
+            self.captured = Some((device, queue));
+        }
+        canvas(|_, _, _| {}, |_, _, _, _| {}).size_full()
+    }
+}
+
+#[test]
+fn frames_start_on_a_window_queue_without_the_window() {
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let window = cx
+        .open_window(size(px(SIDE as f32), px(SIDE as f32)), |_, cx| {
+            cx.new(|_| QueueView { captured: None })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (device, queue) = cx
+        .update_window(window.into(), |root, _, cx| {
+            root.downcast::<QueueView>()
+                .unwrap()
+                .update(cx, |view, _| view.captured.take().unwrap())
+        })
+        .unwrap();
+    let texture = target(&device, TextureFormat::Rgba8Unorm, 1, false);
+    let texels = vec![7u8; (SIDE * SIDE * 4) as usize];
+    let mut frame = device.begin_frame_on(&queue).unwrap();
+    frame
+        .write_texture(
+            &texture,
+            TextureRegion::whole(&texture),
+            &texels,
+            SIDE as usize * 4,
+        )
+        .unwrap();
+    frame.submit().unwrap();
+    let read = device
+        .read_texture_blocking(&texture, TextureRegion::whole(&texture))
+        .unwrap();
+    assert_eq!(read.bytes, texels);
+}

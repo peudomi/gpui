@@ -100,7 +100,11 @@ impl Device {
     }
 
     #[cfg(feature = "gpui")]
-    pub(crate) fn begin_frame(&self, _: &gpui::Window) -> Result<Frame<'_>, GpuError> {
+    pub(crate) fn window_queue(&self, _: &gpui::Window) -> Result<Queue, GpuError> {
+        unsupported()
+    }
+
+    pub(crate) fn begin_frame_on(&self, _: &Queue) -> Result<Frame<'_>, GpuError> {
         unsupported()
     }
 
@@ -131,6 +135,9 @@ impl Texture {
         unsupported()
     }
 }
+
+#[derive(Clone)]
+pub(crate) struct Queue;
 
 pub(crate) struct Buffer {
     pub(crate) size: u64,

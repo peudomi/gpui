@@ -4,5 +4,6 @@ fn main() {
         ("textured", "shaders/textured.wgsl"),
         ("compute", "shaders/compute.wgsl"),
         ("targets", "shaders/targets.wgsl"),
+        ("workgroup", "shaders/workgroup.wgsl"),
     ]);
 }

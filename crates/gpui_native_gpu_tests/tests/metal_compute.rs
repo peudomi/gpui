@@ -6,7 +6,7 @@ use gpui_native_gpu::{
     GpuError, LoadOp, RenderPassDesc, RenderPipelineDesc, StoreOp, Texture, TextureDesc,
     TextureFormat, TextureRegion, TextureUsage, Topology,
 };
-use gpui_native_gpu_tests::{COMPUTE, TARGETS};
+use gpui_native_gpu_tests::{COMPUTE, TARGETS, WORKGROUP};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
 
 const SIDE: u32 = 32;
@@ -348,12 +348,15 @@ fn array_storage_textures_update_each_layer() {
         let mut pass = frame.compute_pass().unwrap();
         pass.set_pipeline(&add_layer).unwrap();
         assert!(matches!(
-            pass.set_texture(5, &single),
+            pass.set_texture(3, &layers),
             Err(GpuError::InvalidArgument(_))
         ));
         pass.set_texture(5, &layers).unwrap();
         pass.dispatch([SIDE / 8, SIDE / 8, 3]).unwrap();
+        pass.set_texture(5, &single).unwrap();
+        pass.dispatch([SIDE / 8, SIDE / 8, 1]).unwrap();
     }
+    let single_read = frame.read_texture(&single, TextureRegion::whole(&single));
     let reads: Vec<_> = (0..3)
         .map(|layer| {
             frame.read_texture(
@@ -372,5 +375,72 @@ fn array_storage_textures_update_each_layer() {
             .flat_map(|index| (index as f32 + layer as f32 + 1.).to_ne_bytes())
             .collect();
         assert_eq!(block_on(read).unwrap().bytes, expected, "layer {layer}");
+    }
+    let ones: Vec<u8> = (0..SIDE * SIDE).flat_map(|_| 1f32.to_ne_bytes()).collect();
+    assert_eq!(block_on(single_read).unwrap().bytes, ones);
+}
+
+#[test]
+fn workgroup_memory_and_runtime_sized_arrays_work() {
+    let device = device();
+    let shader = device.create_shader(&WORKGROUP).unwrap();
+    let pipeline = |entry| {
+        device
+            .create_compute_pipeline(&ComputePipelineDesc {
+                label: None,
+                shader: &shader,
+                entry,
+            })
+            .unwrap()
+    };
+    let (reverse, publish) = (pipeline("reverse"), pipeline("publish"));
+    let published = device
+        .create_texture(&TextureDesc::new(
+            Extent::new(129, 1),
+            TextureFormat::R32Float,
+            TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let values: Vec<u32> = (0..192).map(|value| value * 3 + 1).collect();
+    let bytes: Vec<u8> = values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect();
+    let input = buffer(
+        &device,
+        bytes.len() as u64,
+        BufferUsage::STORAGE,
+        Some(&bytes),
+    );
+    let output = buffer(&device, 4 + 128 * 4, BufferUsage::STORAGE, None);
+    let mut frame = device.begin_frame_on_default_queue().unwrap();
+    {
+        let mut pass = frame.compute_pass().unwrap();
+        pass.set_pipeline(&reverse).unwrap();
+        pass.set_buffer(0, &input, 256).unwrap();
+        pass.set_buffer(1, &output, 0).unwrap();
+        pass.dispatch([2, 1, 1]).unwrap();
+        pass.set_pipeline(&publish).unwrap();
+        pass.set_buffer(1, &output, 0).unwrap();
+        pass.set_texture(2, &published).unwrap();
+        pass.dispatch([129, 1, 1]).unwrap();
+    }
+    frame.submit().unwrap();
+    let words: Vec<u32> = device
+        .read_texture_blocking(&published, TextureRegion::whole(&published))
+        .unwrap()
+        .bytes
+        .chunks(4)
+        .map(|word| f32::from_ne_bytes(word.try_into().unwrap()) as u32)
+        .collect();
+    assert_eq!(words[0], 128 * 1000 + 128);
+    for (index, word) in words[1..].iter().enumerate() {
+        let group = index as u32 / 64;
+        let source = 64 + group * 64 + (63 - index as u32 % 64);
+        assert_eq!(
+            *word,
+            values[source as usize] * (group + 2),
+            "value {index}"
+        );
     }
 }

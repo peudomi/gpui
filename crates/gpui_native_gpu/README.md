@@ -6,14 +6,20 @@ with `Texture::import`, and draw them with `Window::paint_shader`, without
 copying pixels through the CPU.
 
 It covers render pipelines with several color targets, depth and 4x MSAA,
-compute pipelines with storage buffers and 2D or 2D array storage textures
+compute pipelines with workgroup memory, storage buffers (including
+runtime-sized arrays and `arrayLength`) and 2D or 2D array storage textures
 (read-write `R32Float` on Metal tier 1 devices and up, other formats where
-`Capabilities::read_write_storage_textures` says so), and texture reads:
+`Capabilities::read_write_storage_textures` says so; a one-layer texture also
+binds as an array), and texture reads:
 `GpuDevice::read_texture_blocking`, and `ReadFuture`s from
 `GpuDevice::read_texture` and `Frame::read_texture` that finish when the GPU
 has copied the texels, even while no window draws. Read results keep the
 texture's format with packed rows, top to bottom. The copy buffers of reads are pooled
 and reused, up to 64 MiB per device.
+
+Frames start on a window's queue with `GpuDevice::begin_frame(window)`, or
+without the window from a `Queue` taken earlier with `GpuDevice::window_queue`.
+A resource is used only on the queue that first used it.
 
 | Platform | Backend |
 | --- | --- |

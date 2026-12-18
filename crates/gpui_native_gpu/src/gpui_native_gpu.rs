@@ -144,7 +144,18 @@ impl GpuDevice {
     /// GPUI draws next sees the results.
     #[cfg(feature = "gpui")]
     pub fn begin_frame(&self, window: &gpui::Window) -> Result<Frame<'_>, GpuError> {
-        self.0.begin_frame(window).map(Frame)
+        self.begin_frame_on(&self.window_queue(window)?)
+    }
+
+    /// `window`'s queue, for starting frames on it later without the window.
+    #[cfg(feature = "gpui")]
+    pub fn window_queue(&self, window: &gpui::Window) -> Result<Queue, GpuError> {
+        self.0.window_queue(window).map(Queue)
+    }
+
+    /// Starts recording work for `queue`.
+    pub fn begin_frame_on(&self, queue: &Queue) -> Result<Frame<'_>, GpuError> {
+        self.0.begin_frame_on(&queue.0).map(Frame)
     }
 
     /// Starts recording work for the queue given to [`Self::from_raw`], or the first window's.
@@ -244,6 +255,10 @@ pub struct ComputePipeline(backend::ComputePipeline);
 
 /// Work recorded for one queue. Nothing runs until [`Self::submit`].
 pub struct Frame<'a>(backend::Frame<'a>);
+
+/// A queue of this device's that frames can start on, such as a window's.
+#[derive(Clone)]
+pub struct Queue(backend::Queue);
 
 impl Frame<'_> {
     /// Writes `data` at `offset`, ordered with the rest of this frame.

@@ -10,7 +10,7 @@ use crate::{
 };
 use block2::RcBlock;
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
     MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder,
@@ -25,7 +25,7 @@ use objc2_metal::{
     MTLVertexStepFunction, MTLViewport, MTLWinding,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     marker::PhantomData,
     ops::Range,
@@ -146,14 +146,10 @@ fn texture_binding(
             entry.kind, texture.desc.format, texture.desc.usage
         )));
     }
-    if entry.arrayed != (texture.desc.array_layers > 1) {
+    if !entry.arrayed && texture.desc.array_layers > 1 {
         return Err(GpuError::InvalidArgument(format!(
-            "@binding({binding}) takes {} texture; arrays have more than one layer",
-            if entry.arrayed {
-                "an array"
-            } else {
-                "a single-layer"
-            }
+            "@binding({binding}) takes a single-layer texture, not an array of {}",
+            texture.desc.array_layers
         )));
     }
     Ok(entry)
@@ -376,6 +372,7 @@ impl Device {
             raw,
             desc: TextureInfo::from(desc),
             last_queue: RefCell::new(None),
+            array_view: OnceCell::new(),
         })
     }
 
@@ -621,15 +618,24 @@ impl Device {
                 state.maxTotalThreadsPerThreadgroup()
             )));
         }
+        let workgroup_memory = shader.parsed.workgroup_memory(desc.entry);
+        let total = workgroup_memory.iter().sum::<u64>();
+        let max = self.0.device.maxThreadgroupMemoryLength() as u64;
+        if total > max {
+            return Err(pipeline_error(format!(
+                "{total} bytes of workgroup memory exceed this device's {max}"
+            )));
+        }
         Ok(ComputePipeline(Rc::new(ComputeInner {
             state,
             shader: shader.parsed.clone(),
             workgroup,
+            workgroup_memory,
         })))
     }
 
     #[cfg(feature = "gpui")]
-    pub(crate) fn begin_frame(&self, window: &gpui::Window) -> Result<Frame<'_>, GpuError> {
+    pub(crate) fn window_queue(&self, window: &gpui::Window) -> Result<Queue, GpuError> {
         match window.gpu_context() {
             Some(gpui::GpuContext::Metal { device, queue }) => {
                 if !ptr::eq(
@@ -638,10 +644,20 @@ impl Device {
                 ) {
                     return Err(GpuError::DeviceMismatch);
                 }
-                self.frame(queue)
+                Ok(Queue(queue))
             }
             _ => Err(GpuError::NoContext),
         }
+    }
+
+    pub(crate) fn begin_frame_on(&self, queue: &Queue) -> Result<Frame<'_>, GpuError> {
+        if !ptr::eq(
+            ptr::from_ref(&*queue.0.device()).cast::<u8>(),
+            ptr::from_ref(&*self.0.device).cast::<u8>(),
+        ) {
+            return Err(GpuError::DeviceMismatch);
+        }
+        self.frame(queue.0.clone())
     }
 
     pub(crate) fn begin_default_frame(&self) -> Result<Frame<'_>, GpuError> {
@@ -707,13 +723,39 @@ fn compile_at_runtime(
     )
 }
 
+#[derive(Clone)]
+pub(crate) struct Queue(MtlQueue);
+
 pub(crate) struct Texture {
     raw: MtlTexture,
     pub(crate) desc: TextureInfo,
     last_queue: RefCell<Option<MtlQueue>>,
+    array_view: OnceCell<MtlTexture>,
 }
 
 impl Texture {
+    fn for_binding(&self, entry: &Binding) -> Result<&MtlTexture, GpuError> {
+        if !entry.arrayed || self.raw.textureType() == MTLTextureType::Type2DArray {
+            return Ok(&self.raw);
+        }
+        if let Some(view) = self.array_view.get() {
+            return Ok(view);
+        }
+        // SAFETY: A one-layer 2D texture can be viewed as a 2D array with the same format,
+        // levels and layer.
+        let view = unsafe {
+            self.raw
+                .newTextureViewWithPixelFormat_textureType_levels_slices(
+                    self.raw.pixelFormat(),
+                    MTLTextureType::Type2DArray,
+                    NSRange::new(0, self.raw.mipmapLevelCount()),
+                    NSRange::new(0, 1),
+                )
+        }
+        .ok_or_else(backend_error("creating an array view of a texture"))?;
+        Ok(self.array_view.get_or_init(|| view))
+    }
+
     #[cfg(feature = "gpui")]
     pub(crate) fn external(&self) -> Result<gpui::ExternalTexture, GpuError> {
         Ok(gpui::ExternalTexture::Metal(self.raw.clone()))
@@ -786,6 +828,7 @@ struct ComputeInner {
     state: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     shader: Rc<ParsedShader>,
     workgroup: [u32; 3],
+    workgroup_memory: Vec<u64>,
 }
 
 pub(crate) struct ComputePipeline(Rc<ComputeInner>);
@@ -924,6 +967,7 @@ impl Frame<'_> {
             encoder,
             queue: self.queue.clone(),
             pipeline: None,
+            sizes: BufferSizeTable::default(),
             _frame: PhantomData,
         })
     }
@@ -1143,6 +1187,7 @@ impl Frame<'_> {
             queue: self.queue.clone(),
             pipeline: None,
             index_buffer: None,
+            sizes: BufferSizeTable::default(),
             attachments: Attachments {
                 colors: desc
                     .color
@@ -1188,7 +1233,38 @@ pub(crate) struct RenderPass<'a> {
     pipeline: Option<Rc<PipelineInner>>,
     attachments: Attachments,
     index_buffer: Option<IndexBinding>,
+    sizes: BufferSizeTable,
     _frame: PhantomData<&'a mut ()>,
+}
+
+#[derive(Default)]
+struct BufferSizeTable {
+    slot: usize,
+    bytes: Vec<u32>,
+}
+
+impl BufferSizeTable {
+    fn new(shader: &ParsedShader) -> Self {
+        shader.sizes.map_or_else(Self::default, |sizes| Self {
+            slot: sizes.metal_slot as usize,
+            bytes: vec![0; sizes.count as usize],
+        })
+    }
+
+    fn record(&mut self, entry: &Binding, bytes: u64) {
+        if let Some(index) = entry.size_index {
+            self.bytes[index as usize] = bytes.min(u64::from(u32::MAX)) as u32;
+        }
+    }
+
+    fn data(&self) -> Option<(NonNull<std::ffi::c_void>, usize)> {
+        (!self.bytes.is_empty()).then(|| {
+            (
+                NonNull::from(self.bytes.as_slice()).cast(),
+                self.bytes.len() * size_of::<u32>(),
+            )
+        })
+    }
 }
 
 struct IndexBinding {
@@ -1222,6 +1298,7 @@ impl RenderPass<'_> {
         }
         self.encoder.setCullMode(inner.cull_mode);
         self.encoder.setFrontFacingWinding(inner.winding);
+        self.sizes = BufferSizeTable::new(&inner.shader);
         self.pipeline = Some(inner.clone());
         Ok(())
     }
@@ -1264,6 +1341,7 @@ impl RenderPass<'_> {
     ) -> Result<(), GpuError> {
         let entry = buffer_binding(self.shader(), binding, buffer, offset)?;
         claim(&buffer.last_queue, &self.queue)?;
+        self.sizes.record(&entry, buffer.size - offset);
         let index = entry.metal_slot as usize;
         // SAFETY: The slot comes from the shader's binding table and the offset lies within
         // the buffer.
@@ -1289,16 +1367,15 @@ impl RenderPass<'_> {
     pub(crate) fn set_texture(&mut self, binding: u32, texture: &Texture) -> Result<(), GpuError> {
         let entry = texture_binding(self.shader(), binding, texture)?;
         claim(&texture.last_queue, &self.queue)?;
+        let raw = texture.for_binding(&entry)?;
         let index = entry.metal_slot as usize;
         // SAFETY: The slot comes from the shader's binding table.
         unsafe {
             if entry.vertex {
-                self.encoder
-                    .setVertexTexture_atIndex(Some(&texture.raw), index);
+                self.encoder.setVertexTexture_atIndex(Some(raw), index);
             }
             if entry.fragment {
-                self.encoder
-                    .setFragmentTexture_atIndex(Some(&texture.raw), index);
+                self.encoder.setFragmentTexture_atIndex(Some(raw), index);
             }
         }
         Ok(())
@@ -1353,11 +1430,24 @@ impl RenderPass<'_> {
         Ok(())
     }
 
+    fn push_sizes(&self) {
+        if let Some((bytes, length)) = self.sizes.data() {
+            // SAFETY: Metal copies `length` bytes of the live table before returning.
+            unsafe {
+                self.encoder
+                    .setVertexBytes_length_atIndex(bytes, length, self.sizes.slot);
+                self.encoder
+                    .setFragmentBytes_length_atIndex(bytes, length, self.sizes.slot);
+            }
+        }
+    }
+
     pub(crate) fn draw_indexed(
         &mut self,
         indices: Range<u32>,
         base_vertex: i32,
     ) -> Result<(), GpuError> {
+        self.push_sizes();
         let pipeline = self
             .pipeline
             .as_ref()
@@ -1394,6 +1484,7 @@ impl RenderPass<'_> {
     }
 
     pub(crate) fn draw(&mut self, vertices: Range<u32>) -> Result<(), GpuError> {
+        self.push_sizes();
         let pipeline = self
             .pipeline
             .as_ref()
@@ -1414,6 +1505,7 @@ pub(crate) struct ComputePass<'a> {
     encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
     queue: MtlQueue,
     pipeline: Option<Rc<ComputeInner>>,
+    sizes: BufferSizeTable,
     _frame: PhantomData<&'a mut ()>,
 }
 
@@ -1430,6 +1522,15 @@ impl ComputePass<'_> {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: &ComputePipeline) -> Result<(), GpuError> {
         self.encoder.setComputePipelineState(&pipeline.0.state);
+        for (index, length) in pipeline.0.workgroup_memory.iter().enumerate() {
+            // SAFETY: The lengths are multiples of 16 within the device limit, in the order the
+            // translated kernel declares its threadgroup arguments.
+            unsafe {
+                self.encoder
+                    .setThreadgroupMemoryLength_atIndex(*length as usize, index);
+            }
+        }
+        self.sizes = BufferSizeTable::new(&pipeline.0.shader);
         self.pipeline = Some(pipeline.0.clone());
         Ok(())
     }
@@ -1442,6 +1543,7 @@ impl ComputePass<'_> {
     ) -> Result<(), GpuError> {
         let entry = buffer_binding(self.shader(), binding, buffer, offset)?;
         claim(&buffer.last_queue, &self.queue)?;
+        self.sizes.record(&entry, buffer.size - offset);
         if entry.compute {
             // SAFETY: The slot comes from the shader's binding table and the offset lies within
             // the buffer.
@@ -1460,10 +1562,11 @@ impl ComputePass<'_> {
         let entry = texture_binding(self.shader(), binding, texture)?;
         claim(&texture.last_queue, &self.queue)?;
         if entry.compute {
+            let raw = texture.for_binding(&entry)?;
             // SAFETY: The slot comes from the shader's binding table.
             unsafe {
                 self.encoder
-                    .setTexture_atIndex(Some(&texture.raw), entry.metal_slot as usize);
+                    .setTexture_atIndex(Some(raw), entry.metal_slot as usize);
             }
         }
         Ok(())
@@ -1486,6 +1589,13 @@ impl ComputePass<'_> {
             .pipeline
             .as_ref()
             .ok_or_else(|| GpuError::InvalidArgument("set a pipeline before dispatching".into()))?;
+        if let Some((bytes, length)) = self.sizes.data() {
+            // SAFETY: Metal copies `length` bytes of the live table before returning.
+            unsafe {
+                self.encoder
+                    .setBytes_length_atIndex(bytes, length, self.sizes.slot);
+            }
+        }
         let size = |[width, height, depth]: [u32; 3]| MTLSize {
             width: width as usize,
             height: height as usize,
