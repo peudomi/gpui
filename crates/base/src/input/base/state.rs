@@ -4877,7 +4877,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        M::hide_context_menu(self, cx);
+        // The window also reports a blur when another application is activated.
+        // The input keeps the focus then, so a menu that was requested still
+        // opens, just as one that was already open stays.
+        if !self.focus_handle.is_focused(window) {
+            M::hide_context_menu(self, cx);
+        }
         self.undo_manager.break_transaction_coalescing();
 
         // NOTE: Do not cancel select, when blur.
@@ -5458,6 +5463,45 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.emit_change(cx);
         }
         cx.notify();
+    }
+
+    /// Apply an accepted completion and the edits that come with it, such as an
+    /// import at the top of the file, as one undo step.
+    ///
+    /// `additional` must not overlap `range`. Text it inserts right at the start
+    /// of `range` goes before the completed word. The cursor ends after the word.
+    pub(crate) fn replace_completion(
+        &mut self,
+        range: Range<usize>,
+        new_text: String,
+        additional: Vec<(Range<usize>, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_editable() {
+            return;
+        }
+        self.selections.remove_all_but_active();
+        let selection_before = *self.active_selection();
+        let mut cursor = range.start + new_text.len();
+        let mut edits = vec![(range.clone(), new_text)];
+        // The batch applies the first of several edits at one offset first, which
+        // leaves it after the others. The protocol wants them in the given order.
+        for (additional, text) in additional.into_iter().rev() {
+            if additional.start <= range.start {
+                cursor = cursor + text.len() - additional.len();
+            }
+            edits.push((additional, text));
+        }
+        self.replace_text_in_ranges(&edits, window, cx);
+
+        self.selections.remove_all_but_active();
+        self.set_cursor_to(cursor);
+        self.update_preferred_column();
+        self.undo_manager.record_selections(
+            vec![selection_before],
+            self.selections.iter().copied().collect(),
+        );
     }
 
     /// Replacing the whole text can change how many digits the line-number gutter shows, and so
@@ -12611,6 +12655,80 @@ mod tests {
             assert!(state.extras.hover_definition.is_empty());
         });
         crate::input::lsp::set_test_current_modifiers(None);
+    }
+
+    /// An open menu stays open while another application is active, so an
+    /// answer still on its way opens the menu as well. Moving the focus to
+    /// another element of the window discards it.
+    #[gpui::test]
+    fn test_pending_completion_survives_only_a_window_deactivation(cx: &mut TestAppContext) {
+        use futures::channel::oneshot;
+        use lsp_types::{CompletionItem, CompletionResponse};
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct Slow(RefCell<Option<oneshot::Sender<CompletionResponse>>>);
+
+        impl crate::input::CompletionProvider for Slow {
+            fn is_completion_trigger(&self, _: usize, _: &str, _: &mut gpui::App) -> bool {
+                true
+            }
+
+            fn completions(
+                &self,
+                _: &Rope,
+                _: usize,
+                _: lsp_types::CompletionContext,
+                _: &mut Window,
+                cx: &mut gpui::App,
+            ) -> gpui::Task<anyhow::Result<CompletionResponse>> {
+                let (sender, answer) = oneshot::channel();
+                self.0.replace(Some(sender));
+                cx.spawn(async move |_| Ok(answer.await?))
+            }
+        }
+
+        cx.update(crate::init);
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let provider = Rc::new(Slow::default());
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.input.update(cx, |state, cx| {
+                state.extras.lsp.completion_provider = Some(provider.clone());
+                state.focus(window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let mut answer_after = |leave: fn(&mut VisualTestContext)| {
+            cx.update(|window, cx| {
+                view.input.update(cx, |state, cx| {
+                    state.replace_text_in_range(None, "a", window, cx);
+                });
+            });
+            cx.run_until_parked();
+            leave(&mut cx);
+            cx.run_until_parked();
+            let answer = CompletionResponse::Array(vec![CompletionItem::default()]);
+            let delivered = provider.0.take().unwrap().send(answer).is_ok();
+            cx.run_until_parked();
+            let open = view
+                .input
+                .read_with(&cx, |state, _| state.completion_menu_state().open);
+            (delivered, open)
+        };
+        assert_eq!(answer_after(|cx| cx.deactivate_window()), (true, true));
+        assert_eq!(
+            answer_after(|cx| cx.update(|window, _| {
+                window.activate_window();
+            })),
+            (true, true)
+        );
+        assert_eq!(
+            answer_after(|cx| cx.update(|window, cx| window.blur(cx))),
+            (false, false)
+        );
     }
 
     #[gpui::test]
