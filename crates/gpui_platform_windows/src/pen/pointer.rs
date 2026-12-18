@@ -17,7 +17,7 @@ use windows::Win32::{
 };
 
 use super::Frame;
-use crate::HiLoWord;
+use crate::util::HiLoWord;
 
 const MAX_PIXEL_ERROR: f64 = 2.;
 

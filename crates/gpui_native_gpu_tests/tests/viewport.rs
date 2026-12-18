@@ -128,6 +128,11 @@ fn pixel(data: &TextureData, x: u32, y: u32) -> [u8; 4] {
     data.bytes[index..index + 4].try_into().unwrap()
 }
 
+fn screenshot_pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
+    let [blue, green, red, alpha] = image.pixels()[(y * image.size().width.0 as u32 + x) as usize];
+    [red, green, blue, alpha]
+}
+
 #[test]
 fn allocation_grows_in_steps_and_shrinks_with_slack() {
     let device = device();
@@ -304,10 +309,10 @@ fn window_shows_the_target_and_reimports_after_recreation(attachments: ViewportA
             })
             .unwrap();
         assert_eq!(ids.len(), step + 1);
-        for y in 0..SIDE.min(image.height()) {
-            for x in 0..SIDE.min(image.width()) {
+        for y in 0..SIDE.min(image.size().height.0 as u32) {
+            for x in 0..SIDE.min(image.size().width.0 as u32) {
                 assert_eq!(
-                    image.get_pixel(x, y).0,
+                    screenshot_pixel(&image, x, y),
                     pixel(&readback, x, y),
                     "{attachments:?} {side}: {x},{y}"
                 );
