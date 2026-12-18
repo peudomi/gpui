@@ -109,7 +109,7 @@ impl RenderTargetKind {
     fn hwnd(&self) -> Option<HWND> {
         match self {
             RenderTargetKind::Window { hwnd, .. } => Some(*hwnd),
-            #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+            #[cfg(any(test, feature = "headless-renderer"))]
             RenderTargetKind::Offscreen => None,
         }
     }
