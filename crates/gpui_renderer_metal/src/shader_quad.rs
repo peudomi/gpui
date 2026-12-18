@@ -14,12 +14,11 @@ use objc2_metal::{
     MTLRenderPipelineState, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture,
     MTLTextureDescriptor, MTLTextureUsage,
 };
-use parking_lot::Mutex;
-use std::{mem, ptr, sync::Arc};
+use std::{cell::RefCell, mem, ptr, rc::Rc};
 
 pub struct MetalTextures {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
-    state: Mutex<TexturesState>,
+    state: RefCell<TexturesState>,
 }
 
 #[derive(Default)]
@@ -42,22 +41,17 @@ struct PendingUpload {
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
 }
 
-// SAFETY: Metal textures and buffers may be used from any thread; the mutex serializes the bookkeeping.
-unsafe impl Send for MetalTextures {}
-// SAFETY: See the `Send` impl above.
-unsafe impl Sync for MetalTextures {}
-
 impl MetalTextures {
     pub fn new(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Self {
         Self {
             device,
-            state: Mutex::default(),
+            state: RefCell::default(),
         }
     }
 
     fn metal_texture(&self, id: TextureId) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
         self.state
-            .lock()
+            .borrow()
             .textures
             .get(&id)
             .map(|texture| texture.metal_texture.clone())
@@ -67,7 +61,7 @@ impl MetalTextures {
         &self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<()> {
-        let uploads = mem::take(&mut self.state.lock().pending_uploads);
+        let uploads = mem::take(&mut self.state.borrow_mut().pending_uploads);
         if uploads.is_empty() {
             return Ok(());
         }
@@ -129,7 +123,7 @@ impl PlatformTextures for MetalTextures {
             .newTextureWithDescriptor(&descriptor)
             .context("allocating shader texture")?;
 
-        let mut state = self.state.lock();
+        let mut state = self.state.borrow_mut();
         let id = TextureId(state.next_id);
         state.next_id += 1;
         state.textures.insert(
@@ -151,7 +145,7 @@ impl PlatformTextures for MetalTextures {
         bytes_per_row: usize,
     ) -> Result<()> {
         let (texture, row_len) = {
-            let state = self.state.lock();
+            let state = self.state.borrow();
             let texture = state
                 .textures
                 .get(&id)
@@ -202,7 +196,7 @@ impl PlatformTextures for MetalTextures {
                 );
             }
         }
-        self.state.lock().pending_uploads.push(PendingUpload {
+        self.state.borrow_mut().pending_uploads.push(PendingUpload {
             staging,
             bytes_per_row: row_len,
             rect,
@@ -212,7 +206,7 @@ impl PlatformTextures for MetalTextures {
     }
 
     fn remove(&self, id: TextureId) {
-        self.state.lock().textures.remove(&id);
+        self.state.borrow_mut().textures.remove(&id);
     }
 
     fn generation(&self) -> u64 {
@@ -233,7 +227,7 @@ struct Pipeline {
 }
 
 pub struct ShaderQuads {
-    textures: Arc<MetalTextures>,
+    textures: Rc<MetalTextures>,
     pipelines: FxHashMap<u64, Option<Pipeline>>,
     empty_texture: Retained<ProtocolObject<dyn MTLTexture>>,
     reported_params: FxHashMap<u64, usize>,
@@ -270,14 +264,14 @@ impl ShaderQuads {
             );
         }
         Ok(Self {
-            textures: Arc::new(MetalTextures::new(device.clone())),
+            textures: Rc::new(MetalTextures::new(device.clone())),
             pipelines: FxHashMap::default(),
             empty_texture,
             reported_params: FxHashMap::default(),
         })
     }
 
-    pub fn textures(&self) -> &Arc<MetalTextures> {
+    pub fn textures(&self) -> &Rc<MetalTextures> {
         &self.textures
     }
 

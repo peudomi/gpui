@@ -5975,7 +5975,7 @@ impl Window {
             .map(|textures| textures.generation())
     }
 
-    fn platform_textures(&self) -> Result<Arc<dyn crate::PlatformTextures>> {
+    fn platform_textures(&self) -> Result<Rc<dyn crate::PlatformTextures>> {
         self.platform_window
             .textures()
             .context("textures are not supported by this renderer")

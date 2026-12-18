@@ -375,7 +375,7 @@ impl D3D11Renderer {
         self.atlas.clone()
     }
 
-    pub fn textures(&self) -> Option<Arc<dyn PlatformTextures>> {
+    pub fn textures(&self) -> Option<Rc<dyn PlatformTextures>> {
         self.shader_quads.textures()
     }
 

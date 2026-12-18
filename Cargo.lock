@@ -3510,7 +3510,6 @@ dependencies = [
  "gpui_util",
  "itertools 0.14.0",
  "log",
- "parking_lot",
  "windows 0.62.2",
 ]
 

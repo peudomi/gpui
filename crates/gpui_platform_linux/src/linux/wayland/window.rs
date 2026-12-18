@@ -4,7 +4,6 @@ use std::{
     ops::Range,
     ptr::NonNull,
     rc::Rc,
-    sync::Arc,
     time::Instant,
 };
 
@@ -2122,8 +2121,8 @@ impl PlatformWindow for WaylandWindow {
             .clone()
     }
 
-    fn textures(&self) -> Option<Arc<dyn gpui::PlatformTextures>> {
-        let textures: Arc<dyn gpui::PlatformTextures> = self
+    fn textures(&self) -> Option<Rc<dyn gpui::PlatformTextures>> {
+        let textures: Rc<dyn gpui::PlatformTextures> = self
             .borrow()
             .renderer
             .as_ref()

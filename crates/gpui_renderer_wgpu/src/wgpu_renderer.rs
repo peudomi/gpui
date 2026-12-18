@@ -269,7 +269,7 @@ pub struct WgpuRenderer {
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
     atlas: Rc<WgpuAtlas>,
-    textures: Arc<WgpuTextures>,
+    textures: Rc<WgpuTextures>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
@@ -418,7 +418,7 @@ impl WgpuRenderer {
         };
 
         let atlas = Rc::new(WgpuAtlas::from_context(context));
-        let textures = Arc::new(WgpuTextures::from_context(context));
+        let textures = Rc::new(WgpuTextures::from_context(context));
 
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
@@ -452,7 +452,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
         let atlas = Rc::new(WgpuAtlas::from_context(context));
-        let textures = Arc::new(WgpuTextures::from_context(context));
+        let textures = Rc::new(WgpuTextures::from_context(context));
         Self::new_internal(None, context, surface, config, false, None, atlas, textures)
     }
 
@@ -566,7 +566,7 @@ impl WgpuRenderer {
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Rc<WgpuAtlas>,
-        textures: Arc<WgpuTextures>,
+        textures: Rc<WgpuTextures>,
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
@@ -1148,7 +1148,7 @@ impl WgpuRenderer {
         &self.atlas
     }
 
-    pub fn textures(&self) -> &Arc<WgpuTextures> {
+    pub fn textures(&self) -> &Rc<WgpuTextures> {
         &self.textures
     }
 
@@ -1266,7 +1266,7 @@ impl WgpuRendererCore {
     fn new(
         context: &WgpuContext,
         atlas: Rc<WgpuAtlas>,
-        textures: Arc<WgpuTextures>,
+        textures: Rc<WgpuTextures>,
         target_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) -> Self {
@@ -2380,7 +2380,7 @@ impl HeadlessRenderTarget {
 pub struct WgpuHeadlessRenderer {
     context: WgpuContext,
     core: WgpuRendererCore,
-    textures: Arc<WgpuTextures>,
+    textures: Rc<WgpuTextures>,
     render_target: Option<HeadlessRenderTarget>,
     observed_error_generation: u64,
     /// `None` when the device supports neither timestamp nor pipeline statistics queries.
@@ -2610,7 +2610,7 @@ impl WgpuHeadlessRenderer {
         #[cfg(feature = "bench-support")]
         let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
         let atlas = Rc::new(WgpuAtlas::from_context(&context));
-        let textures = Arc::new(WgpuTextures::from_context(&context));
+        let textures = Rc::new(WgpuTextures::from_context(&context));
         let core = WgpuRendererCore::new(
             &context,
             atlas,
@@ -2890,7 +2890,7 @@ trait FrameQueries {
     any(test, feature = "bench-support", feature = "test-support")
 ))]
 impl WgpuHeadlessRenderer {
-    pub fn textures(&self) -> &Arc<WgpuTextures> {
+    pub fn textures(&self) -> &Rc<WgpuTextures> {
         &self.textures
     }
 }

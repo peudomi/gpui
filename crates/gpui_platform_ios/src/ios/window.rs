@@ -50,7 +50,6 @@ use std::{
     ffi::c_void,
     ptr::NonNull,
     rc::{Rc, Weak},
-    sync::Arc,
 };
 
 const KEYBOARD_DISMISS_DISTANCE: Pixels = px(24.);
@@ -1106,7 +1105,7 @@ impl PlatformWindow for IosWindow {
         self.renderer.lock().sprite_atlas().clone()
     }
 
-    fn textures(&self) -> Option<Arc<dyn gpui::PlatformTextures>> {
+    fn textures(&self) -> Option<Rc<dyn gpui::PlatformTextures>> {
         Some(self.renderer.lock().textures().clone())
     }
 

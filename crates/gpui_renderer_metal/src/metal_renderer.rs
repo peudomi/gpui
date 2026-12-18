@@ -469,7 +469,7 @@ impl MetalRenderer {
         &self.sprite_atlas
     }
 
-    pub fn textures(&self) -> &Arc<MetalTextures> {
+    pub fn textures(&self) -> &Rc<MetalTextures> {
         self.shader_quads.textures()
     }
 

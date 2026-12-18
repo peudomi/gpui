@@ -1523,7 +1523,7 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow().sprite_atlas()
     }
 
-    fn textures(&self) -> Option<Arc<dyn PlatformTextures>> {
+    fn textures(&self) -> Option<Rc<dyn PlatformTextures>> {
         self.state.renderer.borrow().textures()
     }
 

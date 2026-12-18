@@ -7,10 +7,9 @@ use gpui::{
 };
 use gpui_shader::{ShaderModule, ShaderQuadInstance, TEXTURE_COUNT};
 use gpui_util::collections::FxHashMap;
-use parking_lot::Mutex;
-use std::{borrow::Cow, mem, num::NonZeroU64, ops::Range, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, mem, num::NonZeroU64, ops::Range, rc::Rc, sync::Arc};
 
-pub struct WgpuTextures(Mutex<TexturesState>);
+pub struct WgpuTextures(RefCell<TexturesState>);
 
 struct TexturesState {
     device: Arc<wgpu::Device>,
@@ -30,7 +29,7 @@ struct Texture {
 
 impl WgpuTextures {
     pub fn from_context(context: &WgpuContext) -> Self {
-        Self(Mutex::new(TexturesState {
+        Self(RefCell::new(TexturesState {
             device: context.device.clone(),
             queue: context.queue.clone(),
             color_format: context.color_texture_format(),
@@ -41,7 +40,7 @@ impl WgpuTextures {
     }
 
     pub fn handle_device_lost(&self, context: &WgpuContext) {
-        let mut state = self.0.lock();
+        let mut state = self.0.borrow_mut();
         state.device = context.device.clone();
         state.queue = context.queue.clone();
         state.color_format = context.color_texture_format();
@@ -51,7 +50,7 @@ impl WgpuTextures {
 
     fn view(&self, id: TextureId) -> Option<wgpu::TextureView> {
         self.0
-            .lock()
+            .borrow()
             .textures
             .get(&id)
             .map(|texture| texture.view.clone())
@@ -69,7 +68,7 @@ impl TexturesState {
 
 impl PlatformTextures for WgpuTextures {
     fn create(&self, size: Size<DevicePixels>, format: TextureFormat) -> Result<TextureId> {
-        let mut state = self.0.lock();
+        let mut state = self.0.borrow_mut();
         let max = state.device.limits().max_texture_dimension_2d as i32;
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0 && size.width.0 <= max && size.height.0 <= max,
@@ -111,7 +110,7 @@ impl PlatformTextures for WgpuTextures {
         bytes: &[u8],
         bytes_per_row: usize,
     ) -> Result<()> {
-        let state = self.0.lock();
+        let state = self.0.borrow();
         let texture = state
             .textures
             .get(&id)
@@ -182,11 +181,11 @@ impl PlatformTextures for WgpuTextures {
     }
 
     fn remove(&self, id: TextureId) {
-        self.0.lock().textures.remove(&id);
+        self.0.borrow_mut().textures.remove(&id);
     }
 
     fn generation(&self) -> u64 {
-        self.0.lock().generation
+        self.0.borrow().generation
     }
 }
 
@@ -224,7 +223,7 @@ struct PreparedQuad {
 }
 
 pub(crate) struct ShaderQuads {
-    textures: Arc<WgpuTextures>,
+    textures: Rc<WgpuTextures>,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     target_format: wgpu::TextureFormat,
@@ -240,7 +239,7 @@ pub(crate) struct ShaderQuads {
 
 impl ShaderQuads {
     pub(crate) fn new(
-        textures: Arc<WgpuTextures>,
+        textures: Rc<WgpuTextures>,
         device: &Arc<wgpu::Device>,
         queue: &Arc<wgpu::Queue>,
         target_format: wgpu::TextureFormat,

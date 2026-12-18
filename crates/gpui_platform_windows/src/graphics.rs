@@ -1,4 +1,4 @@
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 
 use anyhow::Result;
 use gpui::{
@@ -154,7 +154,7 @@ impl GraphicsRenderer {
         }
     }
 
-    pub(crate) fn textures(&self) -> Option<Arc<dyn PlatformTextures>> {
+    pub(crate) fn textures(&self) -> Option<Rc<dyn PlatformTextures>> {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref renderer) => renderer.textures(),

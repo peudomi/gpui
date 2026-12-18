@@ -32,7 +32,6 @@ gpui_shader = { workspace = true, features = ["hlsl"] }
 gpui_util.workspace = true
 itertools.workspace = true
 log.workspace = true
-parking_lot.workspace = true
 windows = { workspace = true, features = [
     "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
