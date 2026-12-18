@@ -13,7 +13,10 @@ mod viewport;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[path = "metal.rs"]
 mod backend;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(target_os = "windows")]
+#[path = "d3d11.rs"]
+mod backend;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 #[path = "stub.rs"]
 mod backend;
 

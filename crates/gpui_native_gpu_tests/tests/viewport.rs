@@ -1,4 +1,4 @@
-#![cfg(any(target_os = "macos", target_os = "ios"))]
+#![cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
 
 use gpui::{
     AppContext as _, Context, HeadlessAppContext, IntoElement, Render, ShaderProgram, Styled as _,
@@ -10,17 +10,10 @@ use gpui_native_gpu::{
     VertexAttribute, VertexBufferLayout, VertexFormat, ViewportAttachments, ViewportTarget,
     ViewportTargetDesc,
 };
-use gpui_native_gpu_tests::MESH;
-use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
+use gpui_native_gpu_tests::{MESH, device};
 use std::sync::Arc;
 
 const SIDE: u32 = 32;
-
-fn device() -> GpuDevice {
-    let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
-    let queue = device.newCommandQueue().expect("a command queue");
-    GpuDevice::from_raw(device, queue).unwrap()
-}
 
 struct Scene {
     pipeline: RenderPipeline,

@@ -179,9 +179,14 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   (`metallib` with `xcrun` on macOS, DXBC with `fxc` on Windows), and release
   builds without precompiled shaders panic unless the `runtime_shaders`
   feature is on. A resource is used only on the queue that first used it.
-  Implemented on Metal; Direct3D 11 and other platforms compile as stubs that
-  return `GpuError::Unsupported`. `gpui_native_gpu_tests` builds its shaders
-  the way an application does and tests the Metal backend.
+  Implemented on Metal and Direct3D 11 (frames record on deferred contexts and
+  run on the immediate context at submit, reads finish by polling event
+  queries); other platforms compile as stubs that return
+  `GpuError::Unsupported`. `gpui_native_gpu_tests` builds its shaders the way
+  an application does and tests the Metal and Direct3D 11 backends.
+- In `gpui_renderer_d3d11`, `RenderTargetKind::hwnd` matches the offscreen
+  target under the same `headless-renderer` condition that declares it, so the
+  crate builds with that feature and without `test-support`.
 
 These changes are documented in detail, with code, rationale, and open
 questions, in [docs/fork](docs/fork/README.md).

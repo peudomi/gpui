@@ -24,8 +24,21 @@ A resource is used only on the queue that first used it.
 | Platform | Backend |
 | --- | --- |
 | macOS, iOS | Metal |
-| Windows | Direct3D 11 (stub, returns `GpuError::Unsupported`) |
+| Windows | Direct3D 11 |
 | Others | stub |
+
+## Direct3D 11
+
+A device has one queue, its immediate context. Frames record on a deferred
+context and run on the immediate context at `submit`, which restores the
+state GPUI's renderer set. Reads finish when an event query says the copy is
+done; `ReadFuture`s poll it on the thread that submitted, so await them on
+that thread. Compute needs feature level 11_0. Storage buffer offsets are
+multiples of 16, uniforms bound at an offset are copied into a constant buffer
+of their own, and render passes take sampled textures and read-only storage
+buffers only. Read-write storage textures other than `R32Float` need typed UAV
+loads (`Capabilities::read_write_storage_textures`), and a shader uses at most
+13 uniform bindings.
 
 ## Viewports
 

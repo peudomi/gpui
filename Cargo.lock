@@ -3273,6 +3273,7 @@ dependencies = [
  "gpui_platform",
  "objc2 0.6.5",
  "objc2-metal 0.3.2",
+ "windows 0.62.2",
 ]
 
 [[package]]

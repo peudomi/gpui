@@ -7,6 +7,8 @@ use naga::{
 pub(crate) const VERTEX_BUFFER_TOP: u32 = 30;
 #[cfg(any(target_os = "windows", feature = "build"))]
 pub(crate) const SAMPLER_INDEX_SPACE: u8 = 7;
+#[cfg(any(target_os = "windows", feature = "build"))]
+pub(crate) const SPECIAL_CONSTANTS_REGISTER: u32 = 13;
 pub(crate) const MAX_VERTEX_BUFFERS: u32 = 8;
 pub(crate) const MAX_WORKGROUP_SIZE: [u32; 3] = [1024, 1024, 64];
 pub(crate) const MAX_WORKGROUP_INVOCATIONS: u32 = 1024;
@@ -231,6 +233,16 @@ impl ParsedShader {
     pub(crate) fn to_hlsl(&self) -> Result<(String, Vec<(String, String)>), String> {
         use naga::back::hlsl;
 
+        let uniforms = self
+            .bindings
+            .iter()
+            .filter(|binding| binding.kind == BindingKind::Uniform)
+            .count() as u32;
+        if uniforms > SPECIAL_CONSTANTS_REGISTER {
+            return Err(format!(
+                "{uniforms} uniform bindings, Direct3D 11 takes at most {SPECIAL_CONSTANTS_REGISTER}"
+            ));
+        }
         let mut binding_map = hlsl::BindingMap::new();
         for binding in &self.bindings {
             binding_map.insert(
@@ -254,6 +266,10 @@ impl ParsedShader {
             shader_model: hlsl::ShaderModel::V5_0,
             binding_map,
             sampler_buffer_binding_map,
+            special_constants_binding: Some(hlsl::BindTarget {
+                register: SPECIAL_CONSTANTS_REGISTER,
+                ..Default::default()
+            }),
             fake_missing_bindings: false,
             zero_initialize_workgroup_memory: false,
             ..Default::default()
@@ -263,7 +279,7 @@ impl ParsedShader {
             .write(&self.module, &self.info, None)
             .map_err(|error| format!("translating to HLSL: {error}"))?;
         let names = self.entry_names(reflection.entry_point_names)?;
-        Ok((bind_samplers_to_registers(&source)?, names))
+        Ok((rewrite_for_shader_model_5(&source)?, names))
     }
 
     #[cfg(any(
@@ -289,15 +305,28 @@ impl ParsedShader {
 }
 
 #[cfg(any(target_os = "windows", feature = "build"))]
-fn bind_samplers_to_registers(hlsl: &str) -> Result<String, String> {
+fn rewrite_for_shader_model_5(hlsl: &str) -> Result<String, String> {
+    use std::fmt::Write as _;
+
     const HEAPS: [&str; 3] = [
         "SamplerState nagaSamplerHeap[2048]: register(s0, space0);",
         "SamplerComparisonState nagaComparisonSamplerHeap[2048]: register(s0, space1);",
         "StructuredBuffer<uint> nagaGroup0SamplerIndexArray : register(t0, space7);",
     ];
+    let special = format!(
+        "ConstantBuffer<NagaConstants> _NagaConstants: register(b{SPECIAL_CONSTANTS_REGISTER});"
+    );
     let mut output = String::with_capacity(hlsl.len());
     for line in hlsl.lines() {
         if HEAPS.contains(&line) {
+            continue;
+        }
+        if line == special {
+            writeln!(
+                output,
+                "cbuffer NagaConstantsBlock : register(b{SPECIAL_CONSTANTS_REGISTER}) {{ NagaConstants _NagaConstants; }}"
+            )
+            .unwrap();
             continue;
         }
         let rewritten = [

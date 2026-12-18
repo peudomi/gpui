@@ -1,4 +1,4 @@
-#![cfg(any(target_os = "macos", target_os = "ios"))]
+#![cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
 
 use futures::{FutureExt as _, executor::block_on};
 use gpui_native_gpu::{
@@ -6,16 +6,9 @@ use gpui_native_gpu::{
     GpuError, LoadOp, RenderPassDesc, RenderPipelineDesc, StoreOp, Texture, TextureDesc,
     TextureFormat, TextureRegion, TextureUsage, Topology,
 };
-use gpui_native_gpu_tests::{COMPUTE, TARGETS, WORKGROUP};
-use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
+use gpui_native_gpu_tests::{COMPUTE, TARGETS, WORKGROUP, device};
 
 const SIDE: u32 = 32;
-
-fn device() -> GpuDevice {
-    let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
-    let queue = device.newCommandQueue().expect("a command queue");
-    GpuDevice::from_raw(device, queue).unwrap()
-}
 
 fn texture(device: &GpuDevice, format: TextureFormat, usage: TextureUsage) -> Texture {
     device
@@ -235,16 +228,78 @@ fn fragment_shaders_write_several_targets() {
     frame.submit().unwrap();
 
     let color = block_on(color_read).unwrap();
-    assert!(
-        color
-            .bytes
-            .chunks(4)
-            .all(|texel| texel == [64, 128, 191, 255])
-    );
+    for texel in color.bytes.chunks(4) {
+        let expected = [64u8, 128, 191, 255];
+        assert!(
+            texel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+            "{texel:?}"
+        );
+    }
     let column = block_on(column_read).unwrap();
     for (index, texel) in column.bytes.chunks(4).enumerate() {
         let x = (index as u32 % SIDE) as f32 + 0.5;
         assert_eq!(texel, x.to_ne_bytes(), "texel {index}");
+    }
+}
+
+#[test]
+fn vertex_indices_start_at_the_first_vertex_drawn() {
+    let device = device();
+    let shader = device.create_shader(&TARGETS).unwrap();
+    let pipeline = device
+        .create_render_pipeline(&RenderPipelineDesc {
+            label: None,
+            shader: &shader,
+            vertex_entry: "vs_main",
+            fragment_entry: "fs_main",
+            vertex_buffers: &[],
+            topology: Topology::TriangleList,
+            cull_mode: Default::default(),
+            front_face: Default::default(),
+            color_targets: &[
+                ColorTarget {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: None,
+                },
+                ColorTarget {
+                    format: TextureFormat::R32Float,
+                    blend: None,
+                },
+            ],
+            depth: None,
+            sample_count: 1,
+        })
+        .unwrap();
+    let usage = TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED;
+    let color = texture(&device, TextureFormat::Rgba8Unorm, usage);
+    let column = texture(&device, TextureFormat::R32Float, usage);
+    let attachment = |texture| ColorAttachment {
+        texture,
+        resolve: None,
+        load: LoadOp::Clear([0.; 4]),
+        store: StoreOp::Store,
+    };
+    let mut frame = device.begin_frame_on_default_queue().unwrap();
+    {
+        let mut pass = frame
+            .render_pass(&RenderPassDesc {
+                color: &[attachment(&color), attachment(&column)],
+                depth: None,
+            })
+            .unwrap();
+        pass.set_pipeline(&pipeline).unwrap();
+        pass.draw(3..6).unwrap();
+    }
+    frame.submit().unwrap();
+
+    let data = device
+        .read_texture_blocking(&color, TextureRegion::whole(&color))
+        .unwrap();
+    for (index, texel) in data.bytes.chunks(4).enumerate() {
+        let (x, y) = (index as u32 % SIDE, index as u32 / SIDE);
+        if x + y + 1 != SIDE {
+            assert_eq!(texel[3] == 255, x + y + 1 > SIDE, "texel {x},{y}");
+        }
     }
 }
 

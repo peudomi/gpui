@@ -1,4 +1,4 @@
-#![cfg(any(target_os = "macos", target_os = "ios"))]
+#![cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
 
 use gpui::{
     AppContext as _, Context, HeadlessAppContext, IntoElement, Render, ShaderProgram, Styled as _,
@@ -11,18 +11,11 @@ use gpui_native_gpu::{
     Texture, TextureData, TextureDesc, TextureFormat, TextureRegion, TextureUsage, Topology,
     VertexAttribute, VertexBufferLayout, VertexFormat,
 };
-use gpui_native_gpu_tests::{MESH, TEXTURED};
-use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
+use gpui_native_gpu_tests::{MESH, TEXTURED, device};
 use std::sync::Arc;
 
 const SIDE: u32 = 32;
 const CLEAR: [f64; 4] = [0., 0., 0., 1.];
-
-fn device() -> GpuDevice {
-    let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
-    let queue = device.newCommandQueue().expect("a command queue");
-    GpuDevice::from_raw(device, queue).unwrap()
-}
 
 fn mesh_pipeline(device: &GpuDevice, sample_count: u32, depth: bool) -> RenderPipeline {
     let shader = device.create_shader(&MESH).unwrap();
@@ -284,8 +277,11 @@ fn sampled_texels_and_uniform_offsets_round_trip() {
     assert_eq!(corner.bytes, texels[(31 * SIDE as usize + 30) * 4..][..8]);
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[test]
 fn resources_stay_on_the_queue_that_first_used_them() {
+    use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
+
     let device = device();
     let other_queue = {
         let raw = MTLCreateSystemDefaultDevice().unwrap();
@@ -370,7 +366,7 @@ impl Render for ViewportView {
                     .unwrap(),
             );
             self.viewport = Some(viewport);
-            self.device = Some(device);
+            drop(device);
         }
         let texture = self.texture.unwrap();
         let program = self.program.clone();

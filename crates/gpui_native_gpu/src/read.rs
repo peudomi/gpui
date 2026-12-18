@@ -35,6 +35,8 @@ impl Future for ReadFuture {
     type Output = Result<TextureData, GpuError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        #[cfg(target_os = "windows")]
+        crate::backend::poll_reads();
         let mut slot = self.0.lock().unwrap_or_else(|error| error.into_inner());
         match slot.result.take() {
             Some(result) => {
@@ -44,6 +46,8 @@ impl Future for ReadFuture {
             None if slot.taken => panic!("ReadFuture polled after it finished"),
             None => {
                 slot.waker = Some(cx.waker().clone());
+                #[cfg(target_os = "windows")]
+                crate::backend::wake_later(cx.waker());
                 Poll::Pending
             }
         }

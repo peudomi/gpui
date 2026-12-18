@@ -6,9 +6,6 @@ use crate::{
 };
 use std::{marker::PhantomData, ops::Range, rc::Rc};
 
-#[cfg(target_os = "windows")]
-const BACKEND: &str = "the Direct3D 11 backend";
-#[cfg(not(target_os = "windows"))]
 const BACKEND: &str = "this platform";
 
 fn unsupported<T>() -> Result<T, GpuError> {
@@ -17,30 +14,14 @@ fn unsupported<T>() -> Result<T, GpuError> {
 
 #[derive(Clone)]
 pub(crate) struct Device {
-    #[cfg(target_os = "windows")]
-    _device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     _not_send: PhantomData<Rc<()>>,
 }
 
 impl Device {
     #[cfg(feature = "gpui")]
     pub(crate) fn for_window(window: &gpui::Window) -> Result<Self, GpuError> {
-        #[cfg(target_os = "windows")]
-        if let Some(gpui::GpuContext::Direct3D11 { device }) = window.gpu_context() {
-            return Self::from_raw(device);
-        }
         let _ = window;
         Err(GpuError::NoContext)
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) fn from_raw(
-        device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
-    ) -> Result<Self, GpuError> {
-        Ok(Self {
-            _device: device,
-            _not_send: PhantomData,
-        })
     }
 
     pub(crate) fn limits(&self) -> Limits {
