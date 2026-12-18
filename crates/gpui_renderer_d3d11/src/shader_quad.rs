@@ -602,3 +602,584 @@ fn compile(source: &str, entry: &str, target: &str) -> Result<ID3DBlob> {
 unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     unsafe { slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::D3D11HeadlessRenderer;
+    use gpui::{
+        AppContext as _, Bounds, ContentMask, Context, Corners, DevicePixels, ExternalTexture,
+        GpuContext, HeadlessAppContext, IntoElement, NoopTextSystem, PaintShader,
+        PlatformHeadlessRenderer, PlatformTextures, Quad, Render, ScaledPixels, Scene,
+        ShaderProgram, Styled as _, TextureFormat, Window, canvas, point, px, rgb, size,
+    };
+    use std::sync::Arc;
+    use windows::Win32::Graphics::{
+        Direct3D11::*,
+        Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+        },
+    };
+
+    const COPY: &str = "fn shade(input: ShadeInput) -> vec4<f32> {\n\
+        return textureLoad(t0, vec2<i32>(input.local), 0);\n\
+    }";
+    const TINT: &str = "struct ShaderParams { color: vec4<f32> }\n\
+        fn shade(input: ShadeInput) -> vec4<f32> { return params.color; }";
+    const LEVEL_ONE: &str = "fn shade(input: ShadeInput) -> vec4<f32> {\n\
+        return textureLoad(t0, vec2<i32>(input.local), 1);\n\
+    }";
+
+    fn renderer() -> D3D11HeadlessRenderer {
+        D3D11HeadlessRenderer::new().unwrap()
+    }
+
+    fn textures(renderer: &D3D11HeadlessRenderer) -> Arc<dyn PlatformTextures> {
+        renderer
+            .textures()
+            .expect("shader quads need feature level 11_0")
+    }
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            size(ScaledPixels(width), ScaledPixels(height)),
+        )
+    }
+
+    fn shader(
+        program: &ShaderProgram,
+        area: Bounds<ScaledPixels>,
+        params: &[u8],
+        textures: &[gpui::TextureId],
+    ) -> PaintShader {
+        let mut slots = [None; gpui::MAX_SHADER_TEXTURES];
+        for (slot, texture) in slots.iter_mut().zip(textures) {
+            *slot = Some(*texture);
+        }
+        PaintShader {
+            order: 0,
+            bounds: area,
+            content_mask: ContentMask {
+                bounds: area,
+                ..Default::default()
+            },
+            opacity: 1.,
+            program: program.clone(),
+            params: params.into(),
+            textures: slots,
+        }
+    }
+
+    fn color_params(color: [f32; 4]) -> Vec<u8> {
+        color.iter().flat_map(|value| value.to_ne_bytes()).collect()
+    }
+
+    fn render(
+        renderer: &mut D3D11HeadlessRenderer,
+        scene: &mut Scene,
+        side: i32,
+    ) -> image::RgbaImage {
+        scene.finish();
+        renderer
+            .render_scene_to_image(scene, size(DevicePixels(side), DevicePixels(side)))
+            .unwrap()
+    }
+
+    fn full_scene(program: &ShaderProgram, side: f32, textures: &[gpui::TextureId]) -> Scene {
+        let mut scene = Scene::default();
+        scene.insert_primitive(shader(
+            program,
+            bounds(0., 0., side, side),
+            &color_params([0.; 4]),
+            textures,
+        ));
+        scene
+    }
+
+    fn device(textures: &dyn PlatformTextures) -> ID3D11Device {
+        match textures.gpu_context() {
+            Some(GpuContext::Direct3D11 { device }) => device,
+            other => panic!("expected a Direct3D 11 context, got {other:?}"),
+        }
+    }
+
+    fn app_texture(
+        device: &ID3D11Device,
+        side: u32,
+        format: DXGI_FORMAT,
+        bind: D3D11_BIND_FLAG,
+        samples: u32,
+        mips: u32,
+        initial: Option<&[u8]>,
+    ) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: side,
+            Height: side,
+            MipLevels: mips,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: samples,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let data = initial.map(|bytes| D3D11_SUBRESOURCE_DATA {
+            pSysMem: bytes.as_ptr().cast(),
+            SysMemPitch: side * 4,
+            SysMemSlicePitch: 0,
+        });
+        let mut texture = None;
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &desc,
+                    data.as_ref().map(std::ptr::from_ref),
+                    Some(&mut texture),
+                )
+                .unwrap();
+        }
+        texture.unwrap()
+    }
+
+    fn clear(device: &ID3D11Device, texture: &ID3D11Texture2D, color: [f32; 4]) {
+        unsafe {
+            let context = device.GetImmediateContext().unwrap();
+            let mut view = None;
+            device
+                .CreateRenderTargetView(texture, None, Some(&mut view))
+                .unwrap();
+            context.ClearRenderTargetView(&view.unwrap(), &color);
+        }
+    }
+
+    fn gradient() -> Vec<u8> {
+        (0..256u32)
+            .flat_map(|index| {
+                let value = index as u8;
+                [value, 255 - value, value.wrapping_mul(7), 255]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn created_texels_round_trip_exactly() {
+        let mut renderer = renderer();
+        let textures = textures(&renderer);
+        let texture = textures
+            .create(
+                size(DevicePixels(16), DevicePixels(16)),
+                TextureFormat::Bgra8Unorm,
+            )
+            .unwrap();
+        textures
+            .update(
+                texture,
+                Bounds::new(
+                    point(DevicePixels(0), DevicePixels(0)),
+                    size(DevicePixels(16), DevicePixels(16)),
+                ),
+                &gradient(),
+                64,
+            )
+            .unwrap();
+        let program = ShaderProgram::new(COPY);
+        let image = render(
+            &mut renderer,
+            &mut full_scene(&program, 16., &[texture]),
+            16,
+        );
+        for (index, pixel) in image.pixels().enumerate() {
+            let value = index as u8;
+            assert_eq!(
+                pixel.0,
+                [value.wrapping_mul(7), 255 - value, value, 255],
+                "texel {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_update_reads_strided_source() {
+        let mut renderer = renderer();
+        let textures = textures(&renderer);
+        let texture = textures
+            .create(
+                size(DevicePixels(8), DevicePixels(8)),
+                TextureFormat::Bgra8Unorm,
+            )
+            .unwrap();
+        textures
+            .update(
+                texture,
+                Bounds::new(
+                    point(DevicePixels(0), DevicePixels(0)),
+                    size(DevicePixels(8), DevicePixels(8)),
+                ),
+                &[0, 0, 0, 255].repeat(64),
+                32,
+            )
+            .unwrap();
+        let mut source = vec![0u8; 10 * 10 * 4];
+        for y in 2..5 {
+            for x in 3..5 {
+                let index = (y * 10 + x) * 4;
+                source[index..index + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+        textures
+            .update(
+                texture,
+                Bounds::new(
+                    point(DevicePixels(1), DevicePixels(4)),
+                    size(DevicePixels(2), DevicePixels(3)),
+                ),
+                &source[(2 * 10 + 3) * 4..],
+                40,
+            )
+            .unwrap();
+        let program = ShaderProgram::new(COPY);
+        let image = render(&mut renderer, &mut full_scene(&program, 8., &[texture]), 8);
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let inside = (1..3).contains(&x) && (4..7).contains(&y);
+            let expected = if inside {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 0, 255]
+            };
+            assert_eq!(pixel.0, expected, "pixel {x},{y}");
+        }
+    }
+
+    #[test]
+    fn follows_draw_order_mask_and_opacity() {
+        let mut renderer = renderer();
+        let program = ShaderProgram::new(TINT);
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            bounds: bounds(0., 0., 32., 32.),
+            content_mask: ContentMask {
+                bounds: bounds(0., 0., 32., 32.),
+                ..Default::default()
+            },
+            background: rgb(0x0000ff).into(),
+            ..Default::default()
+        });
+        let mut rounded = shader(
+            &program,
+            bounds(0., 0., 32., 32.),
+            &color_params([1., 0., 0., 1.]),
+            &[],
+        );
+        rounded.content_mask.corner_radii = Corners::all(ScaledPixels(12.));
+        scene.insert_primitive(rounded);
+        scene.insert_primitive(Quad {
+            bounds: bounds(24., 24., 8., 8.),
+            content_mask: ContentMask {
+                bounds: bounds(24., 24., 8., 8.),
+                ..Default::default()
+            },
+            background: rgb(0x00ff00).into(),
+            ..Default::default()
+        });
+        let mut faded = shader(
+            &program,
+            bounds(16., 0., 8., 8.),
+            &color_params([1., 1., 1., 1.]),
+            &[],
+        );
+        faded.opacity = 0.5;
+        scene.insert_primitive(faded);
+        let image = render(&mut renderer, &mut scene, 32);
+
+        assert_eq!(image.get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert_eq!(image.get_pixel(16, 16).0, [255, 0, 0, 255]);
+        assert_eq!(image.get_pixel(28, 28).0, [0, 255, 0, 255]);
+        let [red, green, blue, _] = image.get_pixel(20, 4).0;
+        assert!(
+            red == 255 && green.abs_diff(128) <= 1 && blue.abs_diff(128) <= 1,
+            "{red} {green} {blue}"
+        );
+    }
+
+    #[test]
+    fn imported_texels_round_trip_exactly() {
+        let mut renderer = renderer();
+        let textures = textures(&renderer);
+        let device = device(&*textures);
+        let texture = app_texture(
+            &device,
+            16,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D11_BIND_SHADER_RESOURCE,
+            1,
+            1,
+            Some(&gradient()),
+        );
+        let id = textures
+            .import(ExternalTexture::Direct3D11(texture))
+            .unwrap();
+        let program = ShaderProgram::new(COPY);
+        let image = render(&mut renderer, &mut full_scene(&program, 16., &[id]), 16);
+        for (index, pixel) in image.pixels().enumerate() {
+            let value = index as u8;
+            assert_eq!(
+                pixel.0,
+                [value, 255 - value, value.wrapping_mul(7), 255],
+                "texel {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_frame_sees_work_on_the_immediate_context() {
+        let mut renderer = renderer();
+        let textures = textures(&renderer);
+        let device = device(&*textures);
+        let texture = app_texture(
+            &device,
+            8,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D11_BIND_FLAG(D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0),
+            1,
+            1,
+            None,
+        );
+        clear(&device, &texture, [0., 1., 0., 1.]);
+        let id = textures
+            .import(ExternalTexture::Direct3D11(texture))
+            .unwrap();
+        let program = ShaderProgram::new(COPY);
+        let image = render(&mut renderer, &mut full_scene(&program, 8., &[id]), 8);
+        assert!(image.pixels().all(|pixel| pixel.0 == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn imported_mipmapped_textures_show_the_level_a_shader_loads() {
+        let mut renderer = renderer();
+        let textures = textures(&renderer);
+        let device = device(&*textures);
+        let texture = app_texture(
+            &device,
+            8,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D11_BIND_FLAG(D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0),
+            1,
+            2,
+            None,
+        );
+        unsafe {
+            let context = device.GetImmediateContext().unwrap();
+            for (mip, color) in [(0, [1., 0., 0., 1.]), (1, [0., 0., 1., 1.])] {
+                let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_RTV { MipSlice: mip },
+                    },
+                };
+                let mut view = None;
+                device
+                    .CreateRenderTargetView(&texture, Some(&desc), Some(&mut view))
+                    .unwrap();
+                context.ClearRenderTargetView(&view.unwrap(), &color);
+            }
+        }
+        let id = textures
+            .import(ExternalTexture::Direct3D11(texture))
+            .unwrap();
+        let program = ShaderProgram::new(LEVEL_ONE);
+        let image = render(&mut renderer, &mut full_scene(&program, 4., &[id]), 4);
+        assert!(
+            image.pixels().all(|pixel| pixel.0 == [0, 0, 255, 255]),
+            "{:?}",
+            image.get_pixel(0, 0)
+        );
+    }
+
+    #[test]
+    fn rejects_textures_the_shader_quad_cannot_read() {
+        let renderer = renderer();
+        let textures = textures(&renderer);
+        let device = device(&*textures);
+        let cases = [
+            (
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                D3D11_BIND_SHADER_RESOURCE,
+                1,
+                "sRGB",
+            ),
+            (DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL, 1, "depth"),
+            (
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                D3D11_BIND_RENDER_TARGET,
+                1,
+                "write-only",
+            ),
+            (
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                D3D11_BIND_FLAG(D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0),
+                4,
+                "multisampled",
+            ),
+        ];
+        for (format, bind, samples, label) in cases {
+            let texture = app_texture(&device, 4, format, bind, samples, 1, None);
+            assert!(
+                textures
+                    .import(ExternalTexture::Direct3D11(texture))
+                    .is_err(),
+                "{label} texture was imported"
+            );
+        }
+    }
+
+    #[test]
+    fn imported_textures_reject_updates() {
+        let renderer = renderer();
+        let textures = textures(&renderer);
+        let device = device(&*textures);
+        let texture = app_texture(
+            &device,
+            4,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_SHADER_RESOURCE,
+            1,
+            1,
+            None,
+        );
+        let id = textures
+            .import(ExternalTexture::Direct3D11(texture))
+            .unwrap();
+        let rect = Bounds::new(
+            point(DevicePixels(0), DevicePixels(0)),
+            size(DevicePixels(4), DevicePixels(4)),
+        );
+        assert!(textures.update(id, rect, &[0; 64], 16).is_err());
+    }
+
+    #[test]
+    fn removal_waits_for_the_next_frame() {
+        let mut renderer = renderer();
+        let textures = textures(&renderer);
+        let texture = textures
+            .create(
+                size(DevicePixels(4), DevicePixels(4)),
+                TextureFormat::Bgra8Unorm,
+            )
+            .unwrap();
+        textures
+            .update(
+                texture,
+                Bounds::new(
+                    point(DevicePixels(0), DevicePixels(0)),
+                    size(DevicePixels(4), DevicePixels(4)),
+                ),
+                &[255, 255, 255, 255].repeat(16),
+                16,
+            )
+            .unwrap();
+        let program = ShaderProgram::new(COPY);
+        textures.remove(texture);
+
+        let image = render(&mut renderer, &mut full_scene(&program, 4., &[texture]), 4);
+        assert!(image.pixels().all(|pixel| pixel.0 == [255, 255, 255, 255]));
+        let image = render(&mut renderer, &mut full_scene(&program, 4., &[texture]), 4);
+        assert!(image.pixels().all(|pixel| pixel.0 == [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn texture_ids_are_unique_across_renderers() {
+        let first = renderer();
+        let second = renderer();
+        let side = size(DevicePixels(1), DevicePixels(1));
+        let a = textures(&first)
+            .create(side, TextureFormat::Bgra8Unorm)
+            .unwrap();
+        let b = textures(&second)
+            .create(side, TextureFormat::Bgra8Unorm)
+            .unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn mismatched_params_skip_the_quad() {
+        let mut renderer = renderer();
+        let program = ShaderProgram::new(TINT);
+        let mut scene = Scene::default();
+        scene.insert_primitive(shader(&program, bounds(0., 0., 4., 4.), &[0; 8], &[]));
+        let image = render(&mut renderer, &mut scene, 4);
+        assert!(image.pixels().all(|pixel| pixel.0 == [0, 0, 0, 255]));
+    }
+
+    struct ViewportView {
+        program: ShaderProgram,
+        texture: Option<gpui::TextureId>,
+    }
+
+    impl Render for ViewportView {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let texture = *self.texture.get_or_insert_with(|| {
+                let Some(GpuContext::Direct3D11 { device }) = window.gpu_context() else {
+                    panic!("the test window exposes no Direct3D 11 context");
+                };
+                let texture = app_texture(
+                    &device,
+                    64,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    D3D11_BIND_FLAG(D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0),
+                    1,
+                    1,
+                    None,
+                );
+                clear(&device, &texture, [0., 0., 1., 1.]);
+                window
+                    .import_texture(ExternalTexture::Direct3D11(texture))
+                    .unwrap()
+            });
+            let program = self.program.clone();
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    window
+                        .paint_shader(bounds, &program, &color_params([0.; 4]), &[texture])
+                        .unwrap();
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[test]
+    fn window_paints_a_texture_drawn_on_its_device_during_render() {
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(()),
+            || {
+                Ok(Some(
+                    Box::new(D3D11HeadlessRenderer::new()?) as Box<dyn PlatformHeadlessRenderer>
+                ))
+            },
+        );
+        let window = cx
+            .open_window(size(px(8.), px(8.)), |_, cx| {
+                cx.new(|_| ViewportView {
+                    program: ShaderProgram::new(COPY),
+                    texture: None,
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        assert!(image.width() > 0);
+        assert!(
+            image.pixels().all(|pixel| pixel.0 == [0, 0, 255, 255]),
+            "{:?}",
+            image.get_pixel(0, 0)
+        );
+    }
+}
