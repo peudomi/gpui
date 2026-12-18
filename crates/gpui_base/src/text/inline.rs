@@ -1029,10 +1029,13 @@ impl Inline {
         let Some(view) = GlobalState::global(cx).text_view_state() else {
             return;
         };
-        let Some(builder) = view.read(cx).link_tooltip.clone() else {
+        // A hover listener needs the hovered link tracked as a tooltip does.
+        let hover = view.read(cx).link_hover.is_some();
+        let builder = view.read(cx).link_tooltip.clone();
+        self.link_tooltip = !self.links.is_empty() && (builder.is_some() || hover);
+        let Some(builder) = builder else {
             return;
         };
-        self.link_tooltip = !self.links.is_empty();
         // Hit testing is unavailable during prepaint, as with native GPUI tooltips.
         let position = window.mouse_position();
         if !self.link_tooltip
@@ -1297,7 +1300,9 @@ impl Inline {
 
 impl Element for Inline {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    /// The element's hitbox, and one over each row of its text, where the
+    /// text cursor shows.
+    type PrepaintState = (Hitbox, Vec<Hitbox>);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1395,9 +1400,30 @@ impl Element for Inline {
         self.request_reveal(window);
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        // As in a browser, the text cursor shows over the text itself, not
+        // over the blank space beside a line or around a paragraph.
+        let text_cursor = GlobalState::global(cx)
+            .text_view_state()
+            .is_some_and(|view| {
+                let view = view.read(cx);
+                view.is_selectable() || view.text_cursor_requested()
+            });
+        let text_hitboxes = if text_cursor {
+            let layout = self.styled_text.layout();
+            Self::text_line_bounds(
+                &PaintedSelectionLayout::new(layout),
+                layout.line_height(),
+                window.content_mask().bounds,
+            )
+            .into_iter()
+            .map(|row| window.insert_hitbox(row, HitboxBehavior::Normal))
+            .collect()
+        } else {
+            Vec::new()
+        };
         self.prepaint_link_tooltip(&hitbox, window, cx);
         self.retain_styled_text(cx);
-        hitbox
+        (hitbox, text_hitboxes)
     }
 
     fn paint(
@@ -1414,7 +1440,7 @@ impl Element for Inline {
         #[cfg(feature = "test-support")]
         crate::test_support::record_text(self.text.clone(), false, bounds, window);
         let current_view = window.current_view();
-        let hitbox = prepaint;
+        let (hitbox, text_hitboxes) = prepaint;
         if !self.reclaim_styled_text() {
             // Cannot happen (only this element takes what it handed over,
             // and a live state is never swept); skip the frame rather than
@@ -1451,11 +1477,25 @@ impl Element for Inline {
             });
         }
 
-        let shows_text_cursor = GlobalState::global(cx)
+        let text_cursor = GlobalState::global(cx)
             .text_view_state()
-            .is_some_and(|view| view.read(cx).shows_text_cursor());
-        if (is_selection || is_selectable) && shows_text_cursor {
-            window.set_cursor_style(CursorStyle::IBeam, &hitbox);
+            .is_some_and(|view| {
+                let view = view.read(cx);
+                ((is_selection || is_selectable) && view.shows_text_cursor())
+                    || view.text_cursor_requested()
+            });
+        if text_cursor {
+            // During a drag that selects, as in a browser, the text cursor
+            // stays over the whole paragraph, blank space included.
+            let dragging = GlobalState::global(cx)
+                .text_view_state()
+                .is_some_and(|view| view.read(cx).is_selecting());
+            let paragraph = dragging.then_some(&*hitbox);
+            for row in paragraph.into_iter().chain(text_hitboxes.iter()) {
+                #[cfg(test)]
+                text_cursor_tests::record(row.bounds);
+                window.set_cursor_style(CursorStyle::IBeam, row);
+            }
         }
 
         // link cursor pointer. Only text under the pointer reads where the pointer
@@ -1499,12 +1539,30 @@ impl Element for Inline {
                     .find(|(candidate, _)| candidate == range)
                     .map(|(_, link)| (key, link.url.clone()))
             });
-            let changed = view.update(cx, |state, _| {
+            let hovered = target.as_ref().map(|(_, url)| url.clone());
+            let window_handle = window.window_handle();
+            let changed = view.update(cx, |state, cx| {
                 let owns_target = state
                     .link_tooltip_target
                     .as_ref()
                     .is_some_and(|(owner, _)| *owner == key);
+                if target.is_some() && state.link_tooltip_target == target {
+                    state.link_hover_painted = true;
+                }
                 if (target.is_some() || owns_target) && state.link_tooltip_target != target {
+                    state.link_hover_painted = target.is_some();
+                    // A link entered reports `None` if the view stops being
+                    // painted while it is hovered.
+                    state.link_hover_watch = target
+                        .as_ref()
+                        .zip(state.link_hover.as_ref())
+                        .and(state.link_hover_marker.as_ref())
+                        .and_then(gpui::WeakEntity::upgrade)
+                        .map(|marker| {
+                            cx.observe_release(&marker, move |state, _, cx| {
+                                state.report_link_hover_gone(window_handle, cx);
+                            })
+                        });
                     state.link_tooltip_target = target;
                     true
                 } else {
@@ -1513,7 +1571,14 @@ impl Element for Inline {
             });
             if changed {
                 cx.notify(current_view);
-                window.request_animation_frame();
+                if let Some(hover) = view.read(cx).link_hover.clone() {
+                    // After the paint, which application code must not
+                    // re-enter.
+                    window.defer(cx, move |window, cx| hover(hovered.as_ref(), window, cx));
+                }
+                if view.read(cx).link_tooltip.is_some() {
+                    window.request_animation_frame();
+                }
             }
         }
 
@@ -1578,7 +1643,10 @@ impl Element for Inline {
                         text_layout.clone(),
                         hitbox.bounds,
                     )
-                    .with_paragraph(self.selection_bounds),
+                    .with_paragraph(self.selection_bounds.map(|row| {
+                        self.paragraph_rows
+                            .unwrap_or_else(|| ParagraphRows::single(row))
+                    })),
                 );
             }
             let (source, range) = self
@@ -1617,7 +1685,11 @@ impl Element for Inline {
                         return;
                     }
 
+                    // Three clicks select the paragraph when it is one line;
+                    // in one with hard line breaks, the line under the
+                    // pointer, as a browser and a platform text view do.
                     if event.click_count == 3
+                        && !text.contains('\n')
                         && let Some(rows) = paragraph_rows
                     {
                         GlobalState::suppress_text_selection(cx);
@@ -1905,15 +1977,22 @@ fn selection_for_multi_click(
         return None;
     }
 
-    let offset = text_layout.index_for_position(pos).ok()?;
+    let offset = match text_layout.index_for_position(pos) {
+        Ok(offset) => offset,
+        // Beside the text, as past a line's end: the nearest word or line,
+        // as a browser selects.
+        Err(nearest) => crate::text_boundary::offset_beside_text(text, nearest),
+    };
 
     match kind {
         TextViewMultiClickKind::Word => word_range_at(text, offset),
-        // Known limitation: a paragraph maps to a single Inline run here. When a
-        // paragraph embeds an inline image it is split into multiple Inline runs,
-        // so triple-click only selects the run on the clicked side of the image.
+        // The line between hard line breaks, across the rows it wraps to;
+        // without breaks, the paragraph. Known limitation: a paragraph maps to
+        // a single Inline run here. When a paragraph embeds an inline image it
+        // is split into multiple Inline runs, so triple-click only selects the
+        // run on the clicked side of the image.
         TextViewMultiClickKind::Paragraph | TextViewMultiClickKind::Line => {
-            (!text.is_empty()).then_some(0..text.len())
+            (!text.is_empty()).then(|| crate::text_boundary::line_range_at(text, offset))
         }
     }
 }
@@ -3885,5 +3964,103 @@ mod uniform_list_tests {
     #[gpui::test]
     fn a_text_view_in_a_uniform_list_wraps_at_its_own_width(cx: &mut TestAppContext) {
         check(true, cx);
+    }
+}
+
+#[cfg(test)]
+mod text_cursor_tests {
+    use std::cell::RefCell;
+
+    use gpui::{
+        AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Pixels, Render,
+        Styled as _, TestAppContext, VisualTestContext, Window, div, px,
+    };
+
+    use crate::text::{TextView, TextViewState};
+
+    thread_local! {
+        static ROWS: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(row: Bounds<Pixels>) {
+        ROWS.with_borrow_mut(|rows| rows.push(row));
+    }
+
+    struct Root(Entity<TextViewState>);
+
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(600.))
+                .child(crate::TextSelectionLayer)
+                .child(TextView::new(&self.0).selectable(true))
+        }
+    }
+
+    /// As in a browser, the text cursor shows over a paragraph's text, not
+    /// over the blank space past the end of its line.
+    #[gpui::test]
+    fn the_text_cursor_shows_over_the_text_only(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            Root(cx.new(|cx| TextViewState::markdown("short words here", cx)))
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        ROWS.with_borrow_mut(Vec::clear);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let view = root.read_with(cx, |root, cx| root.0.read(cx).bounds());
+        let rows = ROWS.with_borrow(Clone::clone);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].size.width > px(40.), "{rows:?}");
+        assert!(
+            rows[0].right() < view.right() - px(200.),
+            "{rows:?} in {view:?}"
+        );
+    }
+
+    /// During a drag that selects, the text cursor stays over the blank
+    /// space the drag passes over, as in a browser, and goes back to the
+    /// text alone once the drag ends.
+    #[gpui::test]
+    fn the_text_cursor_stays_over_blank_space_during_a_drag(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, point};
+        cx.update(crate::init);
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            Root(cx.new(|cx| TextViewState::markdown("short words here", cx)))
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let view = root.read_with(cx, |root, cx| root.0.read(cx).bounds());
+        let widest = || {
+            ROWS.with_borrow(|rows| {
+                rows.iter()
+                    .map(|row| row.size.width)
+                    .fold(px(0.), Pixels::max)
+            })
+        };
+        let (on_text, past_end) = (
+            point(view.left() + px(4.), view.center().y),
+            point(view.right() - px(20.), view.center().y),
+        );
+        cx.simulate_mouse_down(on_text, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(past_end, Some(MouseButton::Left), Modifiers::default());
+        ROWS.with_borrow_mut(Vec::clear);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            widest() > view.size.width - px(40.),
+            "mid-drag: {:?}",
+            ROWS.with_borrow(Clone::clone)
+        );
+
+        cx.simulate_mouse_up(past_end, MouseButton::Left, Modifiers::default());
+        ROWS.with_borrow_mut(Vec::clear);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            widest() < view.size.width - px(200.),
+            "after: {:?}",
+            ROWS.with_borrow(Clone::clone)
+        );
     }
 }
