@@ -75,7 +75,7 @@ include!(concat!(env!("OUT_DIR"), "/gpui_native_gpu_shaders.rs"));
 
 The build translates each shader with naga and compiles it for the target:
 `metallib` with `xcrun` when building on macOS, DXBC with `fxc` when building
-on Windows (`GPUI_FXC_PATH` overrides the compiler). To build for a target the
+on Windows (`GPUI_FXC_PATH`, else the Windows SDK's `fxc.exe`). To build for a target the
 host cannot compile for, set `GPUI_NATIVE_GPU_SHADERS_DIR` to a directory of
 precompiled shaders with their `.sha256` digests. Debug builds without
 binaries fall back to translating at runtime with the `runtime_shaders`

@@ -247,7 +247,7 @@ fn compile_dxbc(name: &str, parsed: &ParsedShader, out_dir: &Path) -> Vec<(Strin
         .unwrap_or_else(|error| panic!("shader {name}: {error}"));
     let hlsl = out_dir.join(format!("{name}.hlsl"));
     fs::write(&hlsl, source).unwrap();
-    let fxc = env::var_os("GPUI_FXC_PATH").map_or_else(|| PathBuf::from("fxc.exe"), PathBuf::from);
+    let fxc = find_fxc();
     let files = binary_files(Platform::Windows, name, parsed);
     parsed
         .module
@@ -279,6 +279,33 @@ fn compile_dxbc(name: &str, parsed: &ParsedShader, out_dir: &Path) -> Vec<(Strin
             (entry, output)
         })
         .collect()
+}
+
+#[cfg(windows)]
+fn find_fxc() -> PathBuf {
+    if let Some(path) = env::var_os("GPUI_FXC_PATH").map(PathBuf::from)
+        && path.is_file()
+    {
+        return path;
+    }
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let sdk = find_msvc_tools::find_windows_sdk(&target_arch).unwrap_or_else(|| {
+        panic!("Failed to find the Windows SDK. Set GPUI_FXC_PATH to the location of fxc.exe.")
+    });
+    sdk.path()
+        .map(|directory| directory.join("fxc.exe"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "Failed to find fxc.exe in Windows SDK {}. Set GPUI_FXC_PATH to its location.",
+                sdk.sdk_version()
+            )
+        })
+}
+
+#[cfg(not(windows))]
+fn find_fxc() -> PathBuf {
+    unreachable!("DXBC is compiled only on Windows hosts")
 }
 
 fn run(command: &mut Command, name: &str) {

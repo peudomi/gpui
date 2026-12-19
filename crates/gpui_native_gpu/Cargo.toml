@@ -21,7 +21,7 @@ gpui = ["dep:gpui"]
 # Compiles WGSL at runtime when no precompiled shader binary was built.
 runtime_shaders = []
 # The functions an application's build script calls to precompile its shaders.
-build = ["naga/msl-out", "naga/hlsl-out"]
+build = ["naga/msl-out", "naga/hlsl-out", "dep:find-msvc-tools"]
 
 [dependencies]
 gpui = { workspace = true, optional = true }
@@ -64,6 +64,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+find-msvc-tools = { workspace = true, optional = true }
 naga = { workspace = true, features = ["hlsl-out"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",

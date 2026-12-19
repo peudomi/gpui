@@ -3254,6 +3254,7 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
  "dispatch2",
+ "find-msvc-tools",
  "gpui",
  "naga 31.0.1",
  "objc2 0.6.5",
