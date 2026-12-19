@@ -29,11 +29,19 @@ impl From<char> for CharacterKind {
 pub(crate) fn is_word_character(character: char) -> bool {
     character == '_'
         || character.is_ascii_alphanumeric()
-        || matches!(character, '\u{00C0}'..='\u{024F}' | '\u{0400}'..='\u{04FF}' | '\u{1E00}'..='\u{1EFF}' | '\u{0300}'..='\u{036F}')
+        || is_latin_or_cyrillic_word_character(character)
         || is_hebrew_or_arabic_word_character(character)
         || is_greek_word_character(character)
+        || is_devanagari_word_character(character)
         // Hangul jamo, compatibility jamo and syllables. Korean separates words with spaces.
         || matches!(character, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}')
+}
+
+/// Letters and combining marks of the Latin and Cyrillic blocks. Their signs,
+/// such as `×`, `÷` and `҂`, still break words.
+fn is_latin_or_cyrillic_word_character(character: char) -> bool {
+    matches!(character, '\u{00C0}'..='\u{024F}' | '\u{0400}'..='\u{04FF}' | '\u{1E00}'..='\u{1EFF}' | '\u{0300}'..='\u{036F}')
+        && (character.is_alphanumeric() || bidi_class(character) == BidiClass::NSM)
 }
 
 /// Letters, digits and combining marks (niqqud, harakat) of the Hebrew and Arabic
@@ -57,6 +65,17 @@ fn is_hebrew_or_arabic_word_character(character: char) -> bool {
 fn is_greek_word_character(character: char) -> bool {
     matches!(character, '\u{0370}'..='\u{03FF}' | '\u{1F00}'..='\u{1FFF}')
         && (character.is_alphanumeric() || bidi_class(character) == BidiClass::NSM)
+}
+
+/// Letters, digits and marks of the Devanagari block. Its punctuation, such
+/// as the danda `।`, still breaks words.
+fn is_devanagari_word_character(character: char) -> bool {
+    matches!(character, '\u{0900}'..='\u{097F}')
+        && (character.is_alphanumeric()
+            || bidi_class(character) == BidiClass::NSM
+            // Spacing vowel signs (Mc), such as `ा` and `ि`, belong to the
+            // word too, but they are neither alphanumeric nor non-spacing.
+            || matches!(character, '\u{0903}' | '\u{093B}' | '\u{093E}'..='\u{0940}' | '\u{0949}'..='\u{094C}' | '\u{094E}'..='\u{094F}'))
 }
 
 pub(crate) fn word_range_from_chars(
@@ -105,6 +124,33 @@ pub(crate) fn word_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
         text[..offset].chars().rev(),
         text[end..].chars(),
     ))
+}
+
+/// Where a click beside the text at the nearest `offset` lands for a word
+/// selection: on the word that ends there, as a browser selects the last
+/// word of a line for a double click past its end.
+pub(crate) fn offset_beside_text(text: &str, offset: usize) -> usize {
+    let offset = clip_offset_left(text, offset);
+    if !text[offset..]
+        .chars()
+        .next()
+        .is_none_or(char::is_whitespace)
+    {
+        return offset;
+    }
+    // Back over the punctuation that ends the line, such as a full stop, to
+    // the word before it; on punctuation alone, that.
+    let mut last = None;
+    for (index, character) in text[..offset].char_indices().rev() {
+        if character.is_whitespace() {
+            break;
+        }
+        last.get_or_insert(index);
+        if is_word_character(character) {
+            return index;
+        }
+    }
+    last.unwrap_or(offset)
 }
 
 pub(crate) fn line_range_at(text: &str, offset: usize) -> Range<usize> {
@@ -176,6 +222,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_word_range_at_math_signs() {
+        for (text, clicked, expected) in [
+            ("1920×1080", "1920", "1920"),
+            ("1920×1080", "1080", "1080"),
+            ("6÷3", "6", "6"),
+            // Accented Latin and Cyrillic letters still join their words.
+            ("naïve café", "fé", "café"),
+            ("Ёлка ёж", "лка", "Ёлка"),
+        ] {
+            let offset = text.find(clicked).unwrap();
+            let actual = word_range_at(text, offset).map(|range| &text[range]);
+            assert_eq!(actual, Some(expected), "{text:?} at {offset}");
+        }
+    }
+
+    #[test]
     fn test_word_range_at_greek() {
         for (text, clicked, expected) in [
             ("Ελληνικά είναι ωραία", "λλην", "Ελληνικά"),
@@ -189,5 +251,40 @@ pub(crate) mod tests {
             let actual = word_range_at(text, offset).map(|range| &text[range]);
             assert_eq!(actual, Some(expected), "{text:?} at {offset}");
         }
+    }
+
+    #[test]
+    fn test_word_range_at_devanagari() {
+        for (text, clicked, expected) in [
+            // Matras are combining marks or spacing marks of the word.
+            ("नमस्ते दुनिया", "मस्त", "नमस्ते"),
+            ("नमस्ते दुनिया", "निया", "दुनिया"),
+            // The danda is punctuation, not part of the word.
+            ("नमस्ते। दुनिया", "स्ते", "नमस्ते"),
+        ] {
+            let offset = text.find(clicked).unwrap();
+            let actual = word_range_at(text, offset).map(|range| &text[range]);
+            assert_eq!(actual, Some(expected), "{text:?} at {offset}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod beside_text_tests {
+    use super::{offset_beside_text, word_range_at};
+
+    #[test]
+    fn a_click_beside_the_text_lands_on_the_last_word_before_it() {
+        let text = "see the notes.\nnext";
+        // Past "notes." at the line's end: on "notes", not the full stop.
+        let end = text.find('\n').unwrap();
+        assert_eq!(
+            word_range_at(text, offset_beside_text(text, end)),
+            Some(8..13)
+        );
+        // On text, a click stays where it is.
+        assert_eq!(offset_beside_text(text, 4), 4);
+        // Punctuation alone keeps it.
+        assert_eq!(offset_beside_text("a !?", 4), 3);
     }
 }
