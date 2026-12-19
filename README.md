@@ -55,8 +55,7 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   `App::set_platform_drag_moved_handler` reports the session's global pointer
   position (from `draggingSession:movedToPoint:` on macOS, and
   `IDropSource::QueryContinueDrag` on Windows). Supporting window
-  APIs: `PlatformWindow::move_to` (programmatic placement),
-  `PlatformWindow::set_accepts_drags` (a window dragged along with the pointer
+  APIs: `PlatformWindow::set_accepts_drags` (a window dragged along with the pointer
   opts out of drop destination routing), and `WindowKind::Overlay`, a
   chrome-less, shadowless, unanimated, non-activating always-on-top surface
   excluded from drag destination routing and mouse hit-testing. Implemented on
@@ -86,8 +85,8 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   the AppKit call by one runloop turn and synthesizes the drag event against
   the receiving window from the live cursor, because a window created in the
   current dispatch does not have its final frame yet and AppKit anchors the
-  drag against the frame it sees, sending the window to a wrong offset. X11 implements `move_to`,
-  `set_accepts_drags`, and `Overlay` (input excluded via an empty SHAPE input
+  drag against the frame it sees, sending the window to a wrong offset. X11 implements
+  `set_accepts_drags` and `Overlay` (input excluded via an empty SHAPE input
   region) but not the outbound drag session, so `AppPrivate` and `SessionMoved`
   are unavailable there; the Wayland backend declines `AppPrivate` sources, and
   the web backend rejects `Overlay`.

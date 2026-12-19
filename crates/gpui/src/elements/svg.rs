@@ -1,22 +1,20 @@
 use std::{
-    f32::consts::TAU,
     hash::{Hash, Hasher},
     path::Path,
     sync::Arc,
-    time::Duration,
 };
 
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, ParsedSvg, Pixels, Point, Radians, SharedString, Size,
-    SpriteAnimation, StyleRefinement, Styled, SvgContent, TransformationMatrix, Window,
-    ease_in_out, ease_out_quint, heartbeat, linear, point, px, quadratic, radians, size,
+    Interactivity, LayoutId, ParsedSvg, Pixels, SharedString, StyleRefinement, Styled,
+    TimedTransformation, Transformation, Window, element::ElementBox, scene::SpriteAnimation,
+    svg_renderer::SvgContent,
 };
 use gpui_util::ResultExt;
 
 /// An SVG element.
 pub struct Svg {
-    interactivity: Interactivity,
+    interactivity: ElementBox<Interactivity>,
     transformation: Option<TimedTransformation>,
     path: Option<SharedString>,
     external_path: Option<SharedString>,
@@ -28,7 +26,7 @@ pub struct Svg {
 #[track_caller]
 pub fn svg() -> Svg {
     Svg {
-        interactivity: Interactivity::new(),
+        interactivity: Interactivity::boxed(),
         transformation: None,
         path: None,
         external_path: None,
@@ -163,7 +161,7 @@ impl Element for Svg {
                     .map(|timed| SpriteAnimation::new(timed, center, scale_factor));
                 // Without an animation, such as with reduced motion, the SVG is
                 // drawn at its starting transformation.
-                let pose = self.transformation.map(|timed| timed.from);
+                let pose = self.transformation.map(|timed| timed.initial());
                 let transformation = pose
                     .map(|pose| pose.into_matrix(center, scale_factor))
                     .unwrap_or_default();
@@ -239,298 +237,6 @@ impl InteractiveElement for Svg {
     }
 }
 
-/// A transformation to apply to an SVG element.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Transformation {
-    scale: Size<f32>,
-    translate: Point<Pixels>,
-    rotate: Radians,
-    alpha: f32,
-}
-
-impl Default for Transformation {
-    fn default() -> Self {
-        Self {
-            scale: size(1.0, 1.0),
-            translate: point(px(0.0), px(0.0)),
-            rotate: radians(0.0),
-            alpha: 1.0,
-        }
-    }
-}
-
-impl Transformation {
-    /// Create a new Transformation with the specified scale along each axis.
-    pub fn scale(scale: Size<f32>) -> Self {
-        Self {
-            scale,
-            ..Self::default()
-        }
-    }
-
-    /// Create a new Transformation with the specified translation.
-    pub fn translate(translate: Point<Pixels>) -> Self {
-        Self {
-            translate,
-            ..Self::default()
-        }
-    }
-
-    /// Create a new Transformation with the specified rotation in radians.
-    pub fn rotate(rotate: impl Into<Radians>) -> Self {
-        let rotate = rotate.into();
-        Self {
-            rotate,
-            ..Self::default()
-        }
-    }
-
-    /// Create a new Transformation that multiplies the SVG's alpha by `alpha`.
-    pub fn alpha(alpha: f32) -> Self {
-        Self {
-            alpha,
-            ..Self::default()
-        }
-    }
-
-    /// Update the alpha factor of this transformation. Unlike an element's
-    /// opacity, this only applies to the SVG itself.
-    pub fn with_alpha(mut self, alpha: f32) -> Self {
-        self.alpha = alpha;
-        self
-    }
-
-    pub(crate) fn alpha_factor(&self) -> f32 {
-        self.alpha
-    }
-
-    /// Update the scaling factor of this transformation.
-    pub fn with_scaling(mut self, scale: Size<f32>) -> Self {
-        self.scale = scale;
-        self
-    }
-
-    /// Update the translation value of this transformation.
-    pub fn with_translation(mut self, translate: Point<Pixels>) -> Self {
-        self.translate = translate;
-        self
-    }
-
-    /// Update the rotation angle of this transformation.
-    pub fn with_rotation(mut self, rotate: impl Into<Radians>) -> Self {
-        self.rotate = rotate.into();
-        self
-    }
-
-    pub(crate) fn into_matrix(
-        self,
-        center: Point<Pixels>,
-        scale_factor: f32,
-    ) -> TransformationMatrix {
-        //Note: if you read this as a sequence of matrix multiplications, start from the bottom
-        TransformationMatrix::unit()
-            .translate(center.scale(scale_factor) + self.translate.scale(scale_factor))
-            .rotate(self.rotate)
-            .scale(self.scale)
-            .translate(center.scale(-scale_factor))
-    }
-}
-
-/// How a value's rate of change varies over one pass of a [`TimedTransformation`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Easing {
-    /// A constant rate.
-    #[default]
-    Linear,
-    /// Starts slowly and accelerates.
-    Quadratic,
-    /// Starts and ends slowly, and speeds up in the middle.
-    EaseInOut,
-    /// Starts quickly and decelerates to a stop.
-    EaseOutQuint,
-    /// Two quick beats, a strong one then a weaker one, followed by a rest.
-    /// Unlike the other easings it ends where it started, so the value
-    /// reaches `to` at the first beat and is back at `from` by the end.
-    Heartbeat,
-}
-
-impl Easing {
-    fn apply(self, delta: f32) -> f32 {
-        match self {
-            Easing::Linear => linear(delta),
-            Easing::Quadratic => quadratic(delta),
-            Easing::EaseInOut => ease_in_out(delta),
-            Easing::EaseOutQuint => ease_out_quint()(delta),
-            Easing::Heartbeat => heartbeat(delta),
-        }
-    }
-}
-
-/// A [`Transformation`] that repeatedly moves from one pose to another over a
-/// period, for [`Svg::with_timed_transformation`].
-///
-/// Each value of the transformation has its own [`Easing`], so for example an
-/// SVG can grow quickly at first while fading at a constant rate.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TimedTransformation {
-    period: Duration,
-    from: Transformation,
-    to: Transformation,
-    scale_easing: Easing,
-    translation_easing: Easing,
-    rotation_easing: Easing,
-    alpha_easing: Easing,
-    alternate: bool,
-    min_frame_interval: Option<Duration>,
-}
-
-impl TimedTransformation {
-    /// Create a timed transformation that repeats every `period`. It animates
-    /// nothing until [`Self::from`] and [`Self::to`] differ.
-    pub fn new(period: Duration) -> Self {
-        Self {
-            period,
-            from: Transformation::default(),
-            to: Transformation::default(),
-            scale_easing: Easing::Linear,
-            translation_easing: Easing::Linear,
-            rotation_easing: Easing::Linear,
-            alpha_easing: Easing::Linear,
-            alternate: false,
-            min_frame_interval: None,
-        }
-    }
-
-    /// Create a timed transformation that turns `from` clockwise, one full
-    /// turn per `period`.
-    pub fn rotation(period: Duration, from: Transformation) -> Self {
-        Self::new(period)
-            .from(from)
-            .to(from.with_rotation(radians(from.rotate.0 + TAU)))
-    }
-
-    fn is_animated(&self) -> bool {
-        !self.period.is_zero() && self.from != self.to
-    }
-
-    /// Set the transformation at the start of each period.
-    pub fn from(mut self, transformation: Transformation) -> Self {
-        self.from = transformation;
-        self
-    }
-
-    /// Set the transformation reached at the end of each period.
-    pub fn to(mut self, transformation: Transformation) -> Self {
-        self.to = transformation;
-        self
-    }
-
-    /// Set the easing of every value.
-    pub fn with_easing(mut self, easing: Easing) -> Self {
-        self.scale_easing = easing;
-        self.translation_easing = easing;
-        self.rotation_easing = easing;
-        self.alpha_easing = easing;
-        self
-    }
-
-    /// Set the easing of the scale.
-    pub fn with_scale_easing(mut self, easing: Easing) -> Self {
-        self.scale_easing = easing;
-        self
-    }
-
-    /// Set the easing of the translation.
-    pub fn with_translation_easing(mut self, easing: Easing) -> Self {
-        self.translation_easing = easing;
-        self
-    }
-
-    /// Set the easing of the rotation.
-    pub fn with_rotation_easing(mut self, easing: Easing) -> Self {
-        self.rotation_easing = easing;
-        self
-    }
-
-    /// Set the easing of the alpha.
-    pub fn with_alpha_easing(mut self, easing: Easing) -> Self {
-        self.alpha_easing = easing;
-        self
-    }
-
-    /// Move from the start to the end and back again within each period,
-    /// instead of jumping back to the start.
-    pub fn alternate(mut self) -> Self {
-        self.alternate = true;
-        self
-    }
-
-    /// Present at most `max_fps` frames per second while nothing but timed
-    /// transformations needs a frame. The least restrictive limit in a window
-    /// wins. Values that are not finite and positive are ignored.
-    pub fn with_max_fps(mut self, max_fps: f32) -> Self {
-        if max_fps.is_finite() && max_fps > 0.0 {
-            self.min_frame_interval = Some(Duration::from_secs_f64(1.0 / max_fps as f64));
-        }
-        self
-    }
-
-    pub(crate) fn min_frame_interval(&self) -> Option<Duration> {
-        self.min_frame_interval
-    }
-
-    /// The transformation `elapsed` time after the animation clock started.
-    pub(crate) fn at(&self, elapsed: Duration) -> Transformation {
-        let period_nanos = self.period.as_nanos();
-        if period_nanos == 0 {
-            return self.from;
-        }
-        let mut delta = Duration::from_nanos((elapsed.as_nanos() % period_nanos) as u64)
-            .as_secs_f32()
-            / self.period.as_secs_f32();
-        if self.alternate {
-            delta = 1.0 - (2.0 * delta - 1.0).abs();
-        }
-
-        let interpolate =
-            |from: f32, to: f32, easing: Easing| from + (to - from) * easing.apply(delta);
-        let (from, to) = (self.from, self.to);
-        Transformation {
-            scale: size(
-                interpolate(from.scale.width, to.scale.width, self.scale_easing),
-                interpolate(from.scale.height, to.scale.height, self.scale_easing),
-            ),
-            translate: point(
-                px(interpolate(
-                    from.translate.x.0,
-                    to.translate.x.0,
-                    self.translation_easing,
-                )),
-                px(interpolate(
-                    from.translate.y.0,
-                    to.translate.y.0,
-                    self.translation_easing,
-                )),
-            ),
-            rotate: radians(interpolate(
-                from.rotate.0,
-                to.rotate.0,
-                self.rotation_easing,
-            )),
-            alpha: interpolate(from.alpha, to.alpha, self.alpha_easing),
-        }
-    }
-}
-
-impl From<Transformation> for TimedTransformation {
-    /// A timed transformation that stays at `transformation`.
-    fn from(transformation: Transformation) -> Self {
-        Self::new(Duration::ZERO)
-            .from(transformation)
-            .to(transformation)
-    }
-}
-
 struct SvgAsset {
     atlas_path: SharedString,
     document: ParsedSvg,
@@ -562,10 +268,12 @@ impl Asset for SvgAsset {
 mod tests {
     use super::{SvgAsset, SvgContent};
     use crate::{
-        Context, DevicePixels, Easing, FileSystem, ImageAssetLoader, ImageCacheError, IntoElement,
-        ReadLimit, Render, RenderSvgParams, Resource, SpriteAnimationId, Styled, TestAppContext,
-        TimedTransformation, Transformation, VisualTestContext, Window, div, prelude::*, px, red,
-        size, svg,
+        Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement, Render,
+        Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation, Transformation,
+        VisualTestContext, Window, div,
+        file_system::{FileSystem, ReadLimit},
+        prelude::*,
+        px, red, size, svg,
     };
     use futures::future::BoxFuture;
     use std::{
@@ -647,11 +355,8 @@ mod tests {
             let svg = cx.fetch_asset::<SvgAsset>(&icon).unwrap().unwrap();
             assert_ne!(svg.atlas_path, SvgContent::Embedded.atlas_path(&svg.atlas_path));
             for width in [32, 64] {
-                let params = RenderSvgParams {
-                    path: svg.atlas_path.clone(),
-                    size: size(DevicePixels(width), DevicePixels(width / 2)),
-                };
-                let (_, alpha) = cx.svg_renderer().render_alpha_mask(&params, SvgContent::Parsed(&svg.document)).unwrap().unwrap();
+                let dimensions = size(DevicePixels(width), DevicePixels(width / 2));
+                let alpha = svg.document.render_alpha_mask(dimensions, DevicePixels(64)).unwrap().bytes;
                 assert_eq!(alpha[width as usize / 2], 255);
                 assert_eq!(alpha[width as usize - 1], 0);
             }
@@ -670,6 +375,84 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[crate::test]
+    fn svg_image_from_path_rasterizes_at_painted_size(cx: &mut TestAppContext) {
+        struct LinkedImage;
+
+        impl Render for LinkedImage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::img(Path::new("virtual/image.svg"))
+                    .w(px(96.))
+                    .h(px(48.))
+            }
+        }
+
+        cx.set_file_system(Arc::new(VirtualFiles::default()));
+        let (_, window) = cx.add_window_view(|_, _| LinkedImage);
+        window.update(|window, _| {
+            let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+            assert_eq!(
+                sprite.tile.bounds.size,
+                sprite.bounds.size.map(DevicePixels::from)
+            );
+        });
+    }
+
+    #[crate::test]
+    fn monochrome_svg_bounds_are_independent_of_mask_resolution(cx: &mut TestAppContext) {
+        struct Icon {
+            data: &'static [u8],
+            width: f32,
+            height: f32,
+        }
+
+        impl Render for Icon {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                svg()
+                    .data(self.data)
+                    .w(px(self.width))
+                    .h(px(self.height))
+                    .text_color(red())
+            }
+        }
+
+        let wide = Icon {
+            data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="100"><rect width="5000" height="100"/></svg>"#,
+            width: 5000.,
+            height: 100.,
+        };
+        let fractional = Icon {
+            data: br#"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="1"><rect width="3" height="1"/></svg>"#,
+            width: 10.,
+            height: 2.,
+        };
+        for (icon, expected) in [
+            (wide, (0., 0., 5000., 100.)),
+            (fractional, (0., -1., 10., 4.)),
+        ] {
+            let (_, window) = cx.add_window_view(move |_, _| icon);
+            window.update(|window, cx| {
+                window.set_scale_factor(1.);
+                let mut first_tile = None;
+                for _ in 0..2 {
+                    window.draw(cx).clear(cx);
+                    let sprite = window.rendered_frame.scene.monochrome_sprites[0];
+                    let bounds = sprite.bounds;
+                    assert_eq!(
+                        (
+                            bounds.origin.x.0,
+                            bounds.origin.y.0,
+                            bounds.size.width.0,
+                            bounds.size.height.0
+                        ),
+                        expected
+                    );
+                    assert_eq!(sprite.tile, *first_tile.get_or_insert(sprite.tile));
+                }
+            });
+        }
     }
 
     const SQUARE_SVG: &[u8] =
