@@ -11,12 +11,12 @@
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
     Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
-    PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TestPlatform, TextSystem,
-    Window, WindowBounds, WindowHandle, WindowOptions,
-    app::{GpuiBorrow, GpuiMode, test_context::test_window},
+    PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TextSystem, Window,
+    WindowBounds, WindowHandle, WindowOptions,
+    app::{GpuiBorrow, GpuiMode},
+    platform::TestPlatform,
 };
 use anyhow::Result;
-use image::RgbaImage;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
 /// A cross-platform headless app context for tests that need real text shaping.
@@ -43,6 +43,7 @@ pub struct HeadlessAppContext {
     /// The foreground executor for running tasks on the main thread.
     pub foreground_executor: ForegroundExecutor,
     dispatcher: TestDispatcher,
+    platform: Rc<TestPlatform>,
     text_system: Arc<TextSystem>,
 }
 
@@ -73,20 +74,18 @@ impl HeadlessAppContext {
             .unwrap_or(0);
 
         let dispatcher = TestDispatcher::new(seed);
-        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let foreground_executor = dispatcher.new_session_executor();
         let background_executor = foreground_executor.background_executor();
 
-        let renderer_factory: Box<dyn Fn() -> Result<Option<Box<dyn PlatformHeadlessRenderer>>>> =
-            Box::new(renderer_factory);
         let platform = TestPlatform::with_platform(
             foreground_executor.clone(),
             platform_text_system.clone(),
-            Some(renderer_factory),
+            Some(Rc::new(renderer_factory)),
         );
 
         let text_system = Arc::new(TextSystem::new(platform_text_system));
         let http_client = http_client::FakeHttpClient::with_404_response();
-        let app = App::new_app(platform, asset_source, http_client);
+        let app = App::new_app(platform.clone(), asset_source, http_client);
         app.borrow_mut().mode = GpuiMode::test();
 
         Self {
@@ -94,6 +93,7 @@ impl HeadlessAppContext {
             background_executor,
             foreground_executor,
             dispatcher,
+            platform,
             text_system,
         }
     }
@@ -134,7 +134,9 @@ impl HeadlessAppContext {
         window: AnyWindowHandle,
         scale_factor: f32,
     ) {
-        test_window(&self.app, window).simulate_scale_factor_change(scale_factor);
+        self.platform
+            .expect_window(window)
+            .simulate_scale_factor_change(scale_factor);
     }
 
     /// Advances the simulated clock.
@@ -172,7 +174,7 @@ impl HeadlessAppContext {
     ///
     /// Requires that the context was created with a renderer factory that
     /// returns `Some` via [`HeadlessAppContext::with_platform`].
-    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<RgbaImage> {
+    pub fn capture_screenshot(&mut self, window: AnyWindowHandle) -> Result<crate::BgraImage> {
         let mut app = self.app.borrow_mut();
         app.update_window(window, |_, window, _| window.render_to_image())?
     }

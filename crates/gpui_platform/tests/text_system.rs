@@ -19,7 +19,7 @@ use std::{
 
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
 /// A weight axis from 100 to 900 and no named instances; covers "m" and "l".
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "windows"))]
 const WEIGHT_AXIS_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWeightAxis.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
@@ -118,6 +118,101 @@ fn svg_uses_fonts_registered_on_the_shared_text_system() -> Result<()> {
 }
 
 #[test]
+fn typographic_bounds_follow_the_outline_not_the_advance() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(VARIABLE_FONT)])?;
+    for (weight, width) in [(FontWeight::NORMAL, 100.), (FontWeight::BOLD, 250.)] {
+        let id = system.font_id(&Font {
+            weight,
+            ..font("GpuiTestVariable")
+        })?;
+        let stem = system.glyph_for_char(id, 'l').context("missing stem")?;
+        let space = system.glyph_for_char(id, ' ').context("missing space")?;
+        assert_eq!(system.advance(id, stem)?.width.round(), 600.);
+        assert_eq!(system.advance(id, space)?.width.round(), 600.);
+        let bounds = system.typographic_bounds(id, stem)?;
+        assert_eq!(bounds.size.map(f32::round), gpui::size(width, 700.));
+        assert_eq!(
+            system.typographic_bounds(id, space)?.size,
+            gpui::size(0., 0.)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn raster_bounds_place_ink_at_the_scaled_outline() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+    let font_id = system.font_id(&font("IBM Plex Sans"))?;
+    let units = system.font_metrics(font_id).units_per_em as f32;
+    for ch in ['o', 'j'] {
+        let glyph_id = system
+            .glyph_for_char(font_id, ch)
+            .context("missing glyph")?;
+        // This static face has no optical sizing. Its outline scales with the em.
+        let outline = system.typographic_bounds(font_id, glyph_id)?;
+        for (font_size, scale_factor) in [(48., 1.), (128., 2.), (96., 3.)] {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(font_size),
+                scale_factor,
+                subpixel_variant: Default::default(),
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = system.glyph_raster_bounds(&params)?;
+            let (size, pixels) = system.rasterize_glyph(&params, bounds)?;
+            let label = format!("{ch:?} at {font_size}px, {scale_factor}x");
+            assert_eq!(size, bounds.size, "{label}");
+            let width = size.width.0 as usize;
+            assert_eq!(pixels.len(), width * size.height.0 as usize, "{label}");
+
+            // Ignore transparent padding and faint antialiasing fringes. Compare
+            // half-covered pixels in baseline coordinates, not bitmap coordinates.
+            let ink = pixels
+                .iter()
+                .enumerate()
+                .filter(|&(_, &alpha)| alpha >= 128)
+                .map(|(i, _)| {
+                    let x = bounds.origin.x.0 + (i % width) as i32;
+                    let y = bounds.origin.y.0 + (i / width) as i32;
+                    gpui::Bounds::new(gpui::point(x, y), gpui::size(1, 1))
+                })
+                .reduce(|a, b| a.union(&b))
+                .with_context(|| format!("{label}: blank glyph"))?;
+            let ink = [ink.left(), ink.top(), ink.right(), ink.bottom()];
+            let scale = font_size * scale_factor / units;
+            let expected = [
+                outline.left(),
+                -outline.bottom(),
+                outline.right(),
+                -outline.top(),
+            ]
+            .map(|edge| (edge * scale).round() as i32);
+            assert!(
+                ink.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                "{label}: ink {ink:?}, expected {expected:?}, bounds {bounds:?}"
+            );
+
+            // A culled glyph can be drawn later from cached bounds, after another
+            // measurement has displaced any pending bitmap (notably on Swash).
+            let other = RenderGlyphParams {
+                glyph_id: system.glyph_for_char(font_id, 'A').context("missing A")?,
+                ..params
+            };
+            system.glyph_raster_bounds(&other)?;
+            let (later_size, later_pixels) = system.rasterize_glyph(&params, bounds)?;
+            assert_eq!(later_size, size, "{label}");
+            assert!(later_pixels == pixels, "{label}: deferred raster differs");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     text_system.add_fonts(vec![Cow::Borrowed(VARIABLE_FONT)])?;
@@ -164,9 +259,9 @@ fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
 
 /// A variable font is drawn at a weight between its named instances.
 ///
-/// CoreText and DirectWrite provide only a variable font's named instances, so this holds only for
-/// cosmic-text, used on Linux and the web, until #419 and #420.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// DirectWrite provides only a variable font's named instances, so this doesn't hold on Windows
+/// until #420.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn variable_font_draws_weights_between_its_named_instances() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -191,9 +286,9 @@ fn variable_font_draws_weights_between_its_named_instances() -> Result<()> {
 
 /// A variable font without named instances is drawn at the requested weight.
 ///
-/// CoreText and DirectWrite provide only a variable font's named instances, so this holds only for
-/// cosmic-text, used on Linux and the web, until #419 and #420.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// DirectWrite provides only a variable font's named instances, so this doesn't hold on Windows
+/// until #420.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn variable_font_without_named_instances_draws_the_requested_weight() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
@@ -213,6 +308,101 @@ fn variable_font_without_named_instances_draws_the_requested_weight() -> Result<
         widths.is_sorted_by(|a, b| a < b),
         "stems at 100, 400 and 900 should widen, got {widths:?}"
     );
+    Ok(())
+}
+
+/// Text laid out in a variable font is drawn at the requested weight, not only the glyphs looked
+/// up in it directly.
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn variable_font_lays_out_text_at_the_requested_weight() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(WEIGHT_AXIS_FONT)])?;
+
+    let widths = [FontWeight::THIN, FontWeight::NORMAL, FontWeight::BLACK]
+        .into_iter()
+        .map(|weight| {
+            let font_id = text_system.font_id(&Font {
+                weight,
+                ..font("GpuiTestWeightAxis")
+            })?;
+            let layout = text_system.layout_line("l", px(16.), &[FontRun { font_id, len: 1 }]);
+            let run = layout.runs.first().context("no run for 'l'")?;
+            assert_eq!(run.font_id, font_id);
+            let glyph = run.glyphs.first().context("no glyph for 'l'")?;
+            glyph_ink_width(&*text_system, run.font_id, glyph.id)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        widths.is_sorted_by(|a, b| a < b),
+        "laid out stems at 100, 400 and 900 should widen, got {widths:?}"
+    );
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn variable_font_reuses_clamped_weights() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(WEIGHT_AXIS_FONT)])?;
+    let select = |weight| {
+        text_system.font_id(&Font {
+            weight: FontWeight(weight),
+            ..font("GpuiTestWeightAxis")
+        })
+    };
+    let thin = select(80.)?;
+    assert_eq!(thin, select(90.)?);
+    assert_eq!(thin, select(100.)?);
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn variable_font_keeps_run_ids_across_feature_changes() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(WEIGHT_AXIS_FONT)])?;
+    let primary = Font {
+        weight: FontWeight(550.),
+        ..font("GpuiTestWeightAxis")
+    };
+    let first = text_system.font_id(&primary)?;
+    let second = text_system.font_id(&Font {
+        features: FontFeatures::new([("liga".parse()?, 0)]),
+        ..primary
+    })?;
+    assert_ne!(first, second);
+    let runs = [first, second].map(|font_id| FontRun { font_id, len: 1 });
+    let layout = text_system.layout_line("ll", px(16.), &runs);
+    let ids = layout
+        .runs
+        .iter()
+        .map(|run| run.font_id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [first, second]);
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn variable_font_ignores_inverted_weight_bounds() -> Result<()> {
+    let mut bytes = WEIGHT_AXIS_FONT.to_vec();
+    // In this fixture the first fvar axis is wght. Swap its 16.16 minimum and maximum.
+    let axis = bytes.windows(4).position(|tag| tag == b"wght").unwrap();
+    let bounds = &mut bytes[axis + 4..axis + 16];
+    assert_eq!(bounds[..4], (100_i32 << 16).to_be_bytes());
+    assert_eq!(bounds[8..], (900_i32 << 16).to_be_bytes());
+    let (minimum, maximum) = bounds.split_at_mut(8);
+    minimum[..4].swap_with_slice(maximum);
+
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Owned(bytes)])?;
+    let regular = text_system.font_id(&font("GpuiTestWeightAxis"))?;
+    let bold = text_system.font_id(&Font {
+        weight: FontWeight::BOLD,
+        ..font("GpuiTestWeightAxis")
+    })?;
+    assert_eq!(regular, bold);
     Ok(())
 }
 
@@ -1402,8 +1592,9 @@ fn fallback_fonts_follow_a_weight_the_font_lacks() -> Result<()> {
 
 /// A variable fallback font is drawn at the requested weight when the font lacks it.
 ///
-/// CoreText and DirectWrite provide only a variable font's named instances, so this holds only for
-/// cosmic-text, used on Linux and the web, until #419 and #420.
+/// DirectWrite provides only a variable font's named instances, and Core Text draws a fallback
+/// font at the weight of the font it falls back from, so this holds only for cosmic-text, used on
+/// Linux and the web, until #418 and #420.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[test]
 fn variable_fallback_fonts_draw_a_weight_the_font_lacks() -> Result<()> {

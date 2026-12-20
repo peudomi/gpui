@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "A Direct3D 11 renderer for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "direct3d", "d3d11", "rendering"]
+categories = ["rendering", "os::windows-apis"]
 readme = "README.md"
 
 [lints]
@@ -19,7 +22,7 @@ doctest = false
 bench-support = ["gpui/bench-support", "headless-renderer"]
 test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into an offscreen texture and reads them back.
-headless-renderer = ["gpui/headless-renderer", "dep:image"]
+headless-renderer = ["gpui/headless-renderer"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow.workspace = true
@@ -27,10 +30,8 @@ etagere.workspace = true
 gpui.workspace = true
 gpui_shader = { workspace = true, features = ["hlsl"] }
 gpui_util.workspace = true
-image = { workspace = true, optional = true }
 itertools.workspace = true
 log.workspace = true
-parking_lot.workspace = true
 windows = { workspace = true, features = [
     "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",

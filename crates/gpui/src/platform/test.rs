@@ -1,16 +1,9 @@
-mod dispatcher;
+#[cfg(any(test, feature = "test-support"))]
+pub(super) mod dispatcher;
 mod display;
 mod platform;
 mod window;
 
-cfg_select! {
-    any(test, feature = "test-support") => {
-        pub use dispatcher::TestDispatcher;
-    }
-    _ => {
-        pub(crate) use dispatcher::TestDispatcher;
-    }
-}
-pub(crate) use display::*;
-pub(crate) use platform::*;
-pub(crate) use window::*;
+use display::TestDisplay;
+pub use platform::TestPlatform;
+pub use window::TestWindow;
