@@ -162,6 +162,20 @@ impl InputModeKind for EditorMode {
         state.extras.lsp.inlay_hints.adjust(range, new_len);
     }
 
+    fn adjust_annotations_batch(
+        state: &mut InputBaseState<Self>,
+        edits: &[(std::ops::Range<usize>, usize)],
+    ) {
+        state.extras.decorations.adjust_for_edits(edits);
+        state.extras.range_decorations.adjust_for_edits(edits);
+        state.extras.gutter_decorations.adjust_for_edits(edits);
+        state
+            .extras
+            .overview_ruler_decorations
+            .adjust_for_edits(edits);
+        state.extras.lsp.inlay_hints.adjust_batch(edits);
+    }
+
     fn refresh_language_features(
         state: &mut InputBaseState<Self>,
         window: &mut Window,
@@ -169,6 +183,14 @@ impl InputModeKind for EditorMode {
     ) {
         let text = state.text().clone();
         state.extras.lsp.update(&text, window, cx);
+    }
+
+    fn accept_completion_menu(
+        state: &mut InputBaseState<Self>,
+        window: &mut Window,
+        cx: &mut gpui::Context<InputBaseState<Self>>,
+    ) -> bool {
+        state.accept_completion_menu(window, cx)
     }
 
     fn accept_inline_completion(

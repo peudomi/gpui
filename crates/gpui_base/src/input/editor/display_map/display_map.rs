@@ -99,7 +99,8 @@ impl DisplayMap {
     }
 
     /// A number that changes whenever a buffer line may have taken different
-    /// display rows: an edit, a rewrap, a change of folds or of spacers.
+    /// display rows: an edit, a rewrap, a change of folds or of spacers. A wrap
+    /// width change rewraps over several frames, changing it on each.
     ///
     /// Compare versions for equality on the same map to invalidate cached
     /// queries. The counter can wrap; it is not a document revision or a count
@@ -390,6 +391,53 @@ impl DisplayMap {
             .adjust_folds_for_edit(edit_start_line, edit_end_line, line_delta);
     }
 
+    /// Adjust folds and candidates for a sorted, disjoint batch of `(pre_edit_range, inserted_len)`
+    /// edits in a single pass.
+    pub(crate) fn adjust_folds_for_edits(
+        &mut self,
+        old_text: &Rope,
+        new_text: &Rope,
+        edits: &[(Range<usize>, usize)],
+    ) {
+        self.pending_initial_folds.clear();
+        if edits.is_empty()
+            || (self.fold_map.folded_ranges().is_empty()
+                && self.fold_map.fold_candidates().is_empty())
+        {
+            return;
+        }
+
+        let old_len = old_text.len();
+        let new_len = new_text.len();
+        let mut line_edits: Vec<(usize, usize, isize)> = Vec::with_capacity(edits.len());
+        let mut byte_delta: isize = 0;
+
+        for (range, inserted_len) in edits {
+            let old_start_line = old_text.offset_to_point(range.start.min(old_len)).row;
+            let old_end_line = old_text.offset_to_point(range.end.min(old_len)).row;
+            let new_start = range.start.saturating_add_signed(byte_delta).min(new_len);
+            let new_end = (new_start + *inserted_len).min(new_len);
+            let new_start_line = new_text.offset_to_point(new_start).row;
+            let new_end_line = new_text.offset_to_point(new_end).row;
+
+            let old_lines = old_end_line.saturating_sub(old_start_line);
+            let new_lines = new_end_line.saturating_sub(new_start_line);
+            let line_delta = new_lines as isize - old_lines as isize;
+            byte_delta += *inserted_len as isize - range.len() as isize;
+
+            if let Some(last) = line_edits.last_mut()
+                && old_start_line <= last.1
+            {
+                last.1 = last.1.max(old_end_line);
+                last.2 += line_delta;
+            } else {
+                line_edits.push((old_start_line, old_end_line, line_delta));
+            }
+        }
+
+        self.fold_map.adjust_folds_for_edits(&line_edits);
+    }
+
     /// Incrementally update fold candidates after a text edit.
     ///
     /// Extracts new fold candidates on the lines of the edited byte range
@@ -410,6 +458,50 @@ impl DisplayMap {
             .merge_candidates_for_edit(new_start_line, new_end_line, new_candidates);
     }
 
+    /// Incrementally update fold candidates after a sorted batch of post-edit byte ranges.
+    ///
+    /// Adjacent or overlapping edited line ranges are coalesced so the extractor and
+    /// candidate merge run once per contiguous span instead of once per edit.
+    pub(crate) fn update_fold_candidates_for_edits(
+        &mut self,
+        mut extract_fold_ranges: impl FnMut(Range<usize>, &Rope) -> Vec<FoldRange>,
+        edit_byte_ranges: &[Range<usize>],
+        new_text: &Rope,
+    ) {
+        if edit_byte_ranges.is_empty() {
+            return;
+        }
+        let text_len = new_text.len();
+        let mut merged_bytes: Vec<Range<usize>> = Vec::new();
+        let mut merged_lines: Vec<std::ops::RangeInclusive<usize>> = Vec::new();
+
+        for range in edit_byte_ranges {
+            let start = range.start.min(text_len);
+            let end = range.end.min(text_len);
+            let start_line = new_text.offset_to_point(start).row;
+            let end_line = new_text.offset_to_point(end).row;
+
+            if let Some(last_lines) = merged_lines.last_mut()
+                && start_line <= last_lines.end().saturating_add(1)
+            {
+                *last_lines = *last_lines.start()..=(*last_lines.end()).max(end_line);
+                if let Some(last_bytes) = merged_bytes.last_mut() {
+                    last_bytes.end = last_bytes.end.max(end);
+                }
+            } else {
+                merged_lines.push(start_line..=end_line);
+                merged_bytes.push(start..end);
+            }
+        }
+
+        let mut new_candidates = Vec::new();
+        for range in merged_bytes {
+            new_candidates.extend(extract_fold_ranges(range, new_text));
+        }
+        self.fold_map
+            .merge_candidates_for_edits(&merged_lines, new_candidates);
+    }
+
     /// Update text (incremental or full)
     pub fn on_text_changed(
         &mut self,
@@ -420,6 +512,23 @@ impl DisplayMap {
     ) {
         self.wrap_map
             .on_text_changed(changed_text, range, new_text, cx);
+        self.rebuild_fold_projection();
+    }
+
+    /// Update text for a sorted, disjoint batch of `(pre_edit_range, inserted_len)` edits
+    /// in a single wrap pass and a single fold projection rebuild.
+    pub(crate) fn on_text_changed_batch(
+        &mut self,
+        old_text: &Rope,
+        changed_text: &Rope,
+        edits: &[(Range<usize>, usize)],
+        cx: &mut App,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        self.wrap_map
+            .on_text_changed_batch(old_text, changed_text, edits, cx);
         self.rebuild_fold_projection();
     }
 
@@ -443,6 +552,43 @@ impl DisplayMap {
     pub fn on_layout_changed(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
         self.wrap_map.on_layout_changed(wrap_width, cx);
         self.rebuild_fold_projection();
+    }
+
+    /// Take `wrap_width` as the width to wrap at, leaving the buffer lines whose breaks may
+    /// change to [`Self::wrap_stale_lines`]. Until then they keep their rows, as estimates.
+    pub(crate) fn begin_wrap_width(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
+        self.wrap_map.begin_wrap_width(wrap_width, cx);
+        self.rebuild_fold_projection();
+    }
+
+    /// Whether some buffer line still waits to be wrapped at the current width.
+    pub(crate) fn has_stale_lines(&self) -> bool {
+        self.wrap_map.wrapper().has_stale_rows()
+    }
+
+    /// Whether some buffer line of `lines` still waits to be wrapped at the current width.
+    pub(crate) fn has_stale_lines_in(&self, lines: Range<usize>) -> bool {
+        self.wrap_map.wrapper().has_stale_rows_in(lines)
+    }
+
+    /// Wrap at the current width the buffer lines of `lines` that wait for it, in order, until
+    /// `deadline` passes, one line at least. Returns the line to continue from: `lines.end`
+    /// once none of `lines` waits.
+    pub(crate) fn wrap_stale_lines(
+        &mut self,
+        lines: Range<usize>,
+        deadline: Option<web_time::Instant>,
+        cx: &mut App,
+    ) -> usize {
+        let version = self.wrap_map.wrapper().version();
+        let next = self.wrap_map.wrap_stale_rows(lines, deadline, cx);
+        if self.wrap_map.wrapper().version() != version {
+            // Rows moved in place: the total alone may not show it.
+            self.fold_map
+                .mark_dirty_with_wrap_count(self.wrap_map.wrap_row_count());
+            self.rebuild_fold_projection();
+        }
+        next
     }
 
     /// Set the wrapping indent for continuation lines.
@@ -627,6 +773,9 @@ impl DisplayMap {
     }
 
     /// Get the wrap row count (before folding)
+    ///
+    /// While lines wait to be wrapped after a wrap width change, their rows
+    /// are estimates and the count may change on the next frames.
     #[inline]
     pub fn wrap_row_count(&self) -> usize {
         self.wrap_map.wrap_row_count()
