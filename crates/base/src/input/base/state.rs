@@ -6327,6 +6327,10 @@ impl<M: InputModeKind> InputBaseState<M> {
             .accessibility
             .as_ref()
             .is_some_and(|accessibility| accessibility.label.is_some());
+        let has_accessibility_id = self
+            .accessibility
+            .as_ref()
+            .is_some_and(|accessibility| accessibility.accessibility_id.is_some());
 
         let element = div()
             .id(EDITOR_ELEMENT_ID)
@@ -6388,6 +6392,11 @@ impl<M: InputModeKind> InputBaseState<M> {
                     .when(!has_label, |this| {
                         this.when_some(trigger.label().cloned(), |this, label| {
                             this.aria_label(label)
+                        })
+                    })
+                    .when(!has_accessibility_id, |this| {
+                        this.when_some(trigger.accessibility_id().cloned(), |this, id| {
+                            this.accessibility_id(id)
                         })
                     })
                     .on_a11y_action(gpui::AccessibleAction::Click, {
@@ -9439,6 +9448,28 @@ mod tests {
                 assert_eq!(state.value(), "1,234");
                 assert_eq!(state.unmask_value(), "1234");
             });
+        });
+    }
+
+    #[gpui::test]
+    fn test_number_input_fraction_limit_without_separator(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| {
+            state.mask_pattern(MaskPattern::Number {
+                separator: None,
+                fraction: Some(2),
+            })
+        });
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "1234.5678", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.read_with(cx, |state, _| assert_eq!(state.value(), "1234.56"));
         });
     }
 
