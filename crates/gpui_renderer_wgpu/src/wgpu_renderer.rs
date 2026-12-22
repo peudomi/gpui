@@ -224,7 +224,7 @@ struct CachedTextureBindGroup {
 
 struct WgpuRendererCore {
     resources: WgpuResources,
-    atlas: Arc<WgpuAtlas>,
+    atlas: Rc<WgpuAtlas>,
     shader_quads: ShaderQuads,
     gamma_offset: u64,
     instance_data_capacity: u64,
@@ -268,8 +268,8 @@ pub struct WgpuRenderer {
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
-    atlas: Arc<WgpuAtlas>,
-    textures: Arc<WgpuTextures>,
+    atlas: Rc<WgpuAtlas>,
+    textures: Rc<WgpuTextures>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
     max_texture_size: u32,
@@ -417,8 +417,8 @@ impl WgpuRenderer {
             }
         };
 
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
-        let textures = Arc::new(WgpuTextures::from_context(context));
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
+        let textures = Rc::new(WgpuTextures::from_context(context));
 
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
@@ -446,14 +446,13 @@ impl WgpuRenderer {
     }
 
     #[cfg(target_family = "wasm")]
-    #[allow(clippy::arc_with_non_send_sync)]
     pub fn new_from_surface(
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
-        let atlas = Arc::new(WgpuAtlas::from_context(context));
-        let textures = Arc::new(WgpuTextures::from_context(context));
+        let atlas = Rc::new(WgpuAtlas::from_context(context));
+        let textures = Rc::new(WgpuTextures::from_context(context));
         Self::new_internal(None, context, surface, config, false, None, atlas, textures)
     }
 
@@ -566,8 +565,8 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
-        atlas: Arc<WgpuAtlas>,
-        textures: Arc<WgpuTextures>,
+        atlas: Rc<WgpuAtlas>,
+        textures: Rc<WgpuTextures>,
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
@@ -830,7 +829,7 @@ impl WgpuRendererCore {
                 "BUG: dual_source_blending flag is true but device does not \
                  have DUAL_SOURCE_BLENDING enabled (device features: {:?}). \
                  Falling back to mono text rendering. Please report this at \
-                 https://github.com/zed-industries/zed/issues",
+                 https://github.com/zed-industries/gpui/issues",
                 device.features(),
             );
         }
@@ -1145,11 +1144,11 @@ impl WgpuRenderer {
         }
     }
 
-    pub fn sprite_atlas(&self) -> &Arc<WgpuAtlas> {
+    pub fn sprite_atlas(&self) -> &Rc<WgpuAtlas> {
         &self.atlas
     }
 
-    pub fn textures(&self) -> &Arc<WgpuTextures> {
+    pub fn textures(&self) -> &Rc<WgpuTextures> {
         &self.textures
     }
 
@@ -1266,8 +1265,8 @@ impl WgpuRenderer {
 impl WgpuRendererCore {
     fn new(
         context: &WgpuContext,
-        atlas: Arc<WgpuAtlas>,
-        textures: Arc<WgpuTextures>,
+        atlas: Rc<WgpuAtlas>,
+        textures: Rc<WgpuTextures>,
         target_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) -> Self {
@@ -2381,7 +2380,7 @@ impl HeadlessRenderTarget {
 pub struct WgpuHeadlessRenderer {
     context: WgpuContext,
     core: WgpuRendererCore,
-    textures: Arc<WgpuTextures>,
+    textures: Rc<WgpuTextures>,
     render_target: Option<HeadlessRenderTarget>,
     observed_error_generation: u64,
     /// `None` when the device supports neither timestamp nor pipeline statistics queries.
@@ -2610,8 +2609,8 @@ impl WgpuHeadlessRenderer {
         let observed_error_generation = context.errors().current_generation();
         #[cfg(feature = "bench-support")]
         let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
-        let atlas = Arc::new(WgpuAtlas::from_context(&context));
-        let textures = Arc::new(WgpuTextures::from_context(&context));
+        let atlas = Rc::new(WgpuAtlas::from_context(&context));
+        let textures = Rc::new(WgpuTextures::from_context(&context));
         let core = WgpuRendererCore::new(
             &context,
             atlas,
@@ -2734,7 +2733,7 @@ impl WgpuHeadlessRenderer {
 
     /// Copies the current render target back to the CPU. Dimensions come from the
     /// target texture itself, so the copy can never disagree with what was rendered.
-    fn read_image(&mut self) -> anyhow::Result<image::RgbaImage> {
+    fn read_image(&mut self) -> anyhow::Result<gpui::BgraImage> {
         let target = self
             .render_target
             .as_ref()
@@ -2834,14 +2833,13 @@ impl WgpuHeadlessRenderer {
         drop(mapped_data);
         readback_buffer.unmap();
 
-        if self.core.target_format == wgpu::TextureFormat::Bgra8Unorm {
+        if self.core.target_format == wgpu::TextureFormat::Rgba8Unorm {
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
         }
 
-        image::RgbaImage::from_raw(width, height, pixels)
-            .ok_or_else(|| anyhow::anyhow!("Failed to create image from headless pixel data"))
+        gpui::BgraImage::from_bgra(width, height, pixels)
     }
 }
 
@@ -2851,7 +2849,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<gpui::BgraImage> {
         self.render(scene, size, false)?;
         self.read_image()
     }
@@ -2860,11 +2858,11 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         self.render(scene, size, true)
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
     }
 
-    fn textures(&self) -> Option<Arc<dyn gpui::PlatformTextures>> {
+    fn textures(&self) -> Option<Rc<dyn gpui::PlatformTextures>> {
         Some(self.textures.clone())
     }
 
@@ -2896,7 +2894,7 @@ trait FrameQueries {
     any(test, feature = "bench-support", feature = "test-support")
 ))]
 impl WgpuHeadlessRenderer {
-    pub fn textures(&self) -> &Arc<WgpuTextures> {
+    pub fn textures(&self) -> &Rc<WgpuTextures> {
         &self.textures
     }
 }

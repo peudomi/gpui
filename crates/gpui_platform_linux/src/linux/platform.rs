@@ -29,10 +29,10 @@ use crate::linux::{
     select_backend,
 };
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
-    GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant, Task, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
+    ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
+    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -46,7 +46,7 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
-pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
+const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 const FILE_PICKER_PORTAL_MISSING: &str =
@@ -77,15 +77,21 @@ pub(crate) enum SystemPowerEvent {
     ModeChanged(PowerMode),
 }
 
+pub(crate) type LinuxTextSystem = cfg_select! {
+    any(feature = "wayland", feature = "x11") => crate::linux::CosmicTextSystem,
+    _ => gpui::NoopTextSystem,
+};
+
 pub(crate) struct LinuxCommon {
     pub(crate) foreground_executor: ForegroundExecutor,
-    pub(crate) text_system: Arc<dyn PlatformTextSystem>,
+    pub(crate) text_system: Arc<LinuxTextSystem>,
     pub(crate) appearance: WindowAppearance,
     pub(crate) auto_hide_scrollbars: bool,
     pub(crate) button_layout: WindowButtonLayout,
     pub(crate) text_scale_factor: f32,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
+    app_id: Option<String>,
     app_name: Option<String>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
     #[cfg_attr(
@@ -117,10 +123,10 @@ impl LinuxCommon {
         let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
         let (power_sender, power_receiver) = calloop::channel::channel();
 
-        #[cfg(any(feature = "wayland", feature = "x11"))]
-        let text_system = Arc::new(crate::linux::CosmicTextSystem::new("IBM Plex Sans"));
-        #[cfg(not(any(feature = "wayland", feature = "x11")))]
-        let text_system = Arc::new(gpui::NoopTextSystem::new());
+        let text_system = Arc::new(cfg_select! {
+            any(feature = "wayland", feature = "x11") => LinuxTextSystem::new("IBM Plex Sans"),
+            _ => LinuxTextSystem::new(),
+        });
 
         let callbacks = PlatformHandlers::default();
 
@@ -137,6 +143,7 @@ impl LinuxCommon {
             text_scale_factor: 1.0,
             callbacks,
             signal,
+            app_id: None,
             app_name: None,
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
             ),
@@ -282,6 +289,7 @@ pub(crate) struct LinuxPlatform {
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
     connection: RefCell<DisplayConnection>,
+    clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
     /// The mode to start in, applied when `run` starts. Windowed in the process's own
     /// environment when unset.
@@ -327,6 +335,7 @@ impl LinuxPlatform {
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
             connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
             startup_environment: RefCell::new(Some(startup)),
@@ -606,6 +615,10 @@ impl Platform for LinuxPlatform {
         });
     }
 
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
+
     #[cfg(not(any(feature = "wayland", feature = "x11")))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow!(
@@ -728,10 +741,6 @@ impl Platform for LinuxPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {
         log::info!("activate is not implemented on Linux, ignoring the call")
-    }
-
-    fn hide(&self) {
-        log::info!("hide is not implemented on Linux, ignoring the call")
     }
 
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
@@ -950,14 +959,18 @@ impl Platform for LinuxPlatform {
         });
     }
 
-    fn set_app_identity(&self, _identifier: &str, name: &str) {
-        self.with_common(|common| common.app_name = Some(name.to_string()));
+    fn set_app_identity(&self, identifier: &str, name: &str) {
+        self.with_common(|common| {
+            common.app_id = (!identifier.is_empty()).then(|| identifier.to_string());
+            common.app_name = (!name.is_empty()).then(|| name.to_string());
+        });
     }
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
         self.with_common(|common| {
             common.system_notifications.show(
                 &common.foreground_executor.background_executor(),
+                common.app_id.as_deref(),
                 common.app_name.as_deref(),
                 notification,
             )
@@ -985,10 +998,8 @@ impl Platform for LinuxPlatform {
         Ok(app_path)
     }
 
-    fn path_for_auxiliary_executable(&self, _name: &str) -> Result<PathBuf> {
-        Err(anyhow::Error::msg(
-            "Platform<LinuxPlatform>::path_for_auxiliary_executable is not implemented yet",
-        ))
+    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
+        gpui_util::sibling_executable(name)
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
@@ -1007,8 +1018,8 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.auto_hide_scrollbars)
     }
 
-    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
-        let url = url.to_string();
+    fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+        let key = key.to_string();
         let username = username.to_string();
         let password = password.to_vec();
         let executor = self.foreground_executor().background_executor();
@@ -1017,8 +1028,8 @@ impl Platform for LinuxPlatform {
             keyring.unlock().await?;
             keyring
                 .create_item(
-                    KEYRING_LABEL,
-                    &vec![("url", &url), ("username", &username)],
+                    &key,
+                    &[(CREDENTIAL_KEY_ATTRIBUTE, &key), ("username", &username)],
                     password,
                     true,
                 )
@@ -1027,49 +1038,41 @@ impl Platform for LinuxPlatform {
         })
     }
 
-    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        let url = url.to_string();
+    fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        let key = key.to_string();
         let executor = self.foreground_executor().background_executor();
         executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
-            let items = keyring.search_items(&vec![("url", &url)]).await?;
-
-            for item in items.into_iter() {
-                if item.label().await.is_ok_and(|label| label == KEYRING_LABEL) {
-                    let attributes = item.attributes().await?;
-                    let username = attributes
-                        .get("username")
-                        .context("Cannot find username in stored credentials")?;
-                    item.unlock().await?;
-                    let secret = item.secret().await?;
-
-                    // we lose the zeroizing capabilities at this boundary,
-                    // a current limitation GPUI's credentials api
-                    return Ok(Some((username.to_string(), secret.to_vec())));
-                } else {
-                    continue;
-                }
-            }
-            Ok(None)
+            let items = keyring
+                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
+                .await?;
+            let Some(item) = items.first() else {
+                return Ok(None);
+            };
+            let attributes = item.attributes().await?;
+            let username = attributes
+                .get("username")
+                .context("Cannot find username in stored credentials")?;
+            item.unlock().await?;
+            let secret = item.secret().await?;
+            Ok(Some((username.to_string(), secret.to_vec())))
         })
     }
 
-    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        let url = url.to_string();
+    fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        let key = key.to_string();
         let executor = self.foreground_executor().background_executor();
         executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
-            let items = keyring.search_items(&vec![("url", &url)]).await?;
-
-            for item in items.into_iter() {
-                if item.label().await.is_ok_and(|label| label == KEYRING_LABEL) {
-                    item.delete().await?;
-                    return Ok(());
-                }
+            let items = keyring
+                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
+                .await?;
+            if let Some(item) = items.first() {
+                item.delete().await?;
             }
 
             Ok(())
@@ -1104,12 +1107,24 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().write_to_clipboard(item)
     }
 
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.clipboard_image_preferences.replace(preferences);
+        #[cfg(feature = "wayland")]
+        if let DisplayConnection::Wayland(connection) = &*self.connection.borrow() {
+            connection.invalidate_clipboard_reads();
+        }
+    }
+
     fn read_from_primary(&self) -> Option<ClipboardItem> {
-        self.connection.borrow().read_from_primary()
+        self.connection
+            .borrow()
+            .read_from_primary(&self.clipboard_image_preferences.borrow())
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.connection.borrow().read_from_clipboard()
+        self.connection
+            .borrow()
+            .read_from_clipboard(&self.clipboard_image_preferences.borrow())
     }
 
     fn add_recent_document(&self, _path: &Path) {}
@@ -1254,6 +1269,14 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
         }
     }
     state
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
+    item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::Image(image) => Some(image),
+        gpui::ClipboardEntry::String(_) | gpui::ClipboardEntry::ExternalPaths(_) => None,
+    })
 }
 
 #[cfg(feature = "wayland")]
@@ -1775,7 +1798,7 @@ mod tests {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};
         use futures::channel::oneshot;
-        use gpui::{ActivityGuard, TestAppContext};
+        use gpui::{ActivityGuard, TestAppContext, TestBackgroundExecutorExt as _};
         use std::{
             sync::{
                 Arc,
@@ -1789,7 +1812,7 @@ mod tests {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
             assert!(guard_tx.send(Ok(release_guard(released.clone()))).is_ok());
-            let guard = await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+            let guard = await_idle_sleep_prevention(guard_rx, cx.background_executor())
                 .await
                 .expect("acquisition should succeed");
 
@@ -1803,7 +1826,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             assert!(guard_tx.send(Err(anyhow!("inhibition rejected"))).is_ok());
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -1817,7 +1840,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             drop(guard_tx);
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -1830,15 +1853,17 @@ mod tests {
         async fn late_guard_after_timeout_is_released(cx: &mut TestAppContext) {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
-            let task = cx.background_executor.spawn({
-                let executor = cx.background_executor.clone();
+            let task = cx.background_executor().spawn({
+                let executor = cx.executor();
                 async move { await_idle_sleep_prevention(guard_rx, &executor).await }
             });
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(9));
+            cx.background_executor()
+                .advance_clock(Duration::from_secs(9));
             cx.run_until_parked();
             assert!(!guard_tx.is_canceled());
-            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.background_executor()
+                .advance_clock(Duration::from_secs(1));
             assert_eq!(
                 task.await
                     .err()
@@ -1952,6 +1977,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, any(feature = "x11", feature = "wayland")))]
+mod display_tests;
 
 #[cfg(test)]
 mod display_mode_tests {
@@ -2089,27 +2117,31 @@ mod display_mode_tests {
 
     type Scenario = fn(&mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()>;
 
+    pub(super) fn run_app(platform: Rc<LinuxPlatform>, scenario: Scenario) {
+        let completed = Rc::new(Cell::new(false));
+        Application::with_platform(platform)
+            .with_quit_mode(QuitMode::Explicit)
+            .run({
+                let completed = completed.clone();
+                move |cx| {
+                    cx.spawn(async move |cx| {
+                        scenario(cx).await;
+                        completed.set(true);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
+            });
+        assert!(completed.get(), "scenario did not complete");
+    }
+
     /// Runs `scenario` on a headless platform in a child process, where `WAYLAND_DISPLAY` names a
     /// socket that doesn't exist.
     fn run_scenario(name: &str, modes: WindowingModes, scenario: Scenario) {
         if std::env::var(SCENARIO_ENV).as_deref() == Ok(name) {
             let platform = Rc::new(LinuxPlatform::new(modes));
             platform.set_initial_windowing(WindowingRequest::Headless);
-            let completed = Rc::new(Cell::new(false));
-            Application::with_platform(platform)
-                .with_quit_mode(QuitMode::Explicit)
-                .run({
-                    let completed = completed.clone();
-                    move |cx| {
-                        cx.spawn(async move |cx| {
-                            scenario(cx).await;
-                            completed.set(true);
-                            cx.update(|cx| cx.quit());
-                        })
-                        .detach();
-                    }
-                });
-            assert!(completed.get(), "scenario did not complete");
+            run_app(platform, scenario);
             return;
         }
 
