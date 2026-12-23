@@ -13,9 +13,13 @@ use super::{
 pub struct SearchMatcher {
     text: Rope,
     pub query: Option<AhoCorasick>,
+    /// The query for a case-insensitive search that is not ASCII, which
+    /// `query` folds only for ASCII letters.
+    unicode_query: Option<regex::Regex>,
     matched_ranges: Rc<Vec<Range<usize>>>,
     current_match_ix: usize,
     replacing: bool,
+    whole_word: bool,
 }
 
 /// One search over an input: the query, how the built-in panel shows it, and
@@ -77,6 +81,12 @@ impl SearchSession {
     /// run since. Matches are highlighted while this holds.
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Whether matches must be whole words. Set through the input state's
+    /// [`InputBaseState::set_search_whole_word`] or the panel's toggle.
+    pub fn is_whole_word(&self) -> bool {
+        self.matcher.is_whole_word()
     }
 
     pub(crate) fn update_query(&mut self, query: impl Into<String>, case_insensitive: bool) {
@@ -197,6 +207,35 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Require search matches to be whole words.
+    ///
+    /// A match is a whole word when the character immediately before it and
+    /// the character immediately after it are not word characters
+    /// (`char::is_alphanumeric()` or `_`). The bounds are evaluated on whole
+    /// Unicode characters, so a match adjacent to an accented letter or a CJK
+    /// character is not a whole word.
+    ///
+    /// The option is off by default and stays in effect across query and case
+    /// changes, like [`InputBaseState::set_search_query`]'s case mode. The
+    /// built-in search panel toggles it with
+    /// [`InputBaseState::search_session`]'s current value, and a custom search
+    /// UI can set it through this method.
+    pub fn set_search_whole_word(&mut self, whole_word: bool, cx: &mut Context<Self>) {
+        if self.search_session.is_whole_word() == whole_word {
+            return;
+        }
+        self.search_session.anchor_offset = self
+            .last_layout
+            .as_ref()
+            .map(|layout| layout.visible_range_offset.start);
+        self.search_session.matcher.set_whole_word(whole_word);
+        self.sync_search_matcher();
+        if let Some(anchor) = self.search_session.anchor_offset {
+            self.search_session.matcher.update_cursor_by_offset(anchor);
+        }
+        cx.notify();
+    }
+
     /// End the search: hide the built-in panel and the match highlights. The
     /// query is kept so the next [`InputBaseState::open_search`] resumes it.
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
@@ -246,13 +285,16 @@ impl<M: InputModeKind> InputBaseState<M> {
         let direction = matcher
             .has_next_without_wrap()
             .then_some(MoveDirection::Down);
-        if direction.is_none() {
-            matcher.set_current_match_index(0);
-        }
         matcher.begin_replacement();
         let range_utf16 = self.range_to_utf16(&range);
         self.scroll_to(next.end, direction, cx);
         self.replace_text_in_range_silent(Some(range_utf16), replacement, window, cx);
+        // The replacement can match the query itself, as `Foo` for `foo`
+        // does, and is not to be replaced again.
+        self.sync_search_matcher();
+        self.search_session
+            .matcher
+            .move_to_match_from(range.start + replacement.len());
         true
     }
 
@@ -332,9 +374,11 @@ impl SearchMatcher {
         Self {
             text: "".into(),
             query: None,
+            unicode_query: None,
             matched_ranges: Rc::new(Vec::new()),
             current_match_ix: 0,
             replacing: false,
+            whole_word: false,
         }
     }
 
@@ -355,7 +399,37 @@ impl SearchMatcher {
                 .build([query])
                 .expect("failed to build input search query")
         });
+        // A query too long to compile within the regex size limit keeps the
+        // ASCII-folding matcher rather than failing the search.
+        self.unicode_query = (case_insensitive && !query.is_ascii())
+            .then(|| {
+                regex::RegexBuilder::new(&regex::escape(query))
+                    .case_insensitive(true)
+                    .build()
+                    .ok()
+            })
+            .flatten();
         self.update_matches();
+    }
+
+    /// Require matches to be whole words, filtering the current text again.
+    ///
+    /// The setting is off by default and stays in effect when
+    /// [`SearchMatcher::update_query`] changes the query, so a search UI only
+    /// sets it when the user toggles the option. A match is kept when the
+    /// characters around it on both sides are not word characters
+    /// (`char::is_alphanumeric()` or `_`).
+    pub fn set_whole_word(&mut self, whole_word: bool) {
+        if self.whole_word == whole_word {
+            return;
+        }
+        self.whole_word = whole_word;
+        self.update_matches();
+    }
+
+    /// Whether matches must be whole words.
+    pub fn is_whole_word(&self) -> bool {
+        self.whole_word
     }
 
     pub fn matched_ranges(&self) -> Rc<Vec<Range<usize>>> {
@@ -411,8 +485,19 @@ impl SearchMatcher {
         self.replacing = true;
     }
 
+    #[cfg(test)]
     fn set_current_match_index(&mut self, index: usize) {
         self.current_match_ix = index.min(self.matched_ranges.len().saturating_sub(1));
+    }
+
+    /// Make the first match at or after `offset` the current one, wrapping to
+    /// the first match when there is none.
+    fn move_to_match_from(&mut self, offset: usize) {
+        self.current_match_ix = self
+            .matched_ranges
+            .iter()
+            .position(|range| range.start >= offset)
+            .unwrap_or(0);
     }
 
     fn next_index(&self) -> Option<usize> {
@@ -427,13 +512,43 @@ impl SearchMatcher {
 
     fn update_matches(&mut self) {
         let mut ranges = Vec::new();
-        if let Some(query) = &self.query {
+        if let Some(query) = &self.unicode_query {
             let text = self.text.to_string();
-            ranges.extend(
-                query
-                    .stream_find_iter(text.as_bytes())
-                    .map(|result| result.expect("input search match").range()),
-            );
+            let mut start = 0;
+            while let Some(found) = query.find_at(&text, start) {
+                let range = found.range();
+                if self.whole_word && !has_whole_word_boundaries(&text, &range) {
+                    // Look again from the next character, so this match does
+                    // not hide a later one that overlaps it.
+                    start =
+                        range.start + text[range.start..].chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+                start = range.end.max(range.start + 1);
+                ranges.push(range);
+            }
+        } else if let Some(query) = &self.query {
+            let text = self.text.to_string();
+            if self.whole_word {
+                // Filter overlapping matches before enforcing non-overlap, so an
+                // earlier match that fails the boundary check cannot consume a
+                // later match that passes it.
+                let mut previous_end = 0;
+                for found in query.find_overlapping_iter(text.as_bytes()) {
+                    let range = found.range();
+                    if range.start < previous_end || !has_whole_word_boundaries(&text, &range) {
+                        continue;
+                    }
+                    previous_end = range.end;
+                    ranges.push(range);
+                }
+            } else {
+                ranges.extend(
+                    query
+                        .stream_find_iter(text.as_bytes())
+                        .map(|result| result.expect("input search match").range()),
+                );
+            }
         }
         self.matched_ranges = Rc::new(ranges);
         if !self.replacing || self.is_empty() {
@@ -443,6 +558,16 @@ impl SearchMatcher {
         }
         self.replacing = false;
     }
+}
+
+fn has_whole_word_boundaries(text: &str, range: &Range<usize>) -> bool {
+    let before = text[..range.start].chars().next_back();
+    let after = text[range.end..].chars().next();
+    !before.is_some_and(is_word_character) && !after.is_some_and(is_word_character)
+}
+
+fn is_word_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
 }
 
 impl Iterator for SearchMatcher {
@@ -569,5 +694,84 @@ mod tests {
         assert_eq!(matcher.len(), 2);
         assert_eq!(matcher.current_match_index(), 1);
         assert_eq!(matcher.label(), "2/2");
+    }
+
+    fn whole_word_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+        let mut matcher = SearchMatcher::new();
+        matcher.update(&Rope::from(text));
+        matcher.update_query(query, false);
+        matcher.set_whole_word(true);
+        matcher.matched_ranges().as_ref().clone()
+    }
+
+    #[test]
+    fn whole_word_filters_ascii_separators_digits_and_underscores() {
+        assert_eq!(whole_word_ranges("cat catalog", "cat"), vec![0..3]);
+        assert_eq!(whole_word_ranges("catalog cat", "cat"), vec![8..11]);
+        assert_eq!(whole_word_ranges("cat, cat.", "cat"), vec![0..3, 5..8]);
+        assert_eq!(whole_word_ranges("cat_2 cat2 cat", "cat"), vec![11..14]);
+        assert_eq!(whole_word_ranges("2cat cat3 cat", "cat"), vec![10..13]);
+    }
+
+    #[test]
+    fn whole_word_checks_whole_unicode_characters_on_both_sides() {
+        let text = "caté écat cat 猫cat cat猫 cat";
+        assert_eq!(whole_word_ranges(text, "cat"), vec![12..15, 30..33]);
+
+        // The same boundaries hold when the query itself is non-ASCII.
+        assert_eq!(whole_word_ranges("猫 猫猫 猫", "猫"), vec![0..3, 11..14]);
+    }
+
+    #[test]
+    fn case_insensitive_search_folds_non_ascii_letters() {
+        let mut matcher = SearchMatcher::new();
+        matcher.update(&Rope::from("Привет привет ÄPFEL äpfel"));
+        matcher.update_query("ПРИВЕТ", true);
+        assert_eq!(matcher.len(), 2);
+        matcher.update_query("äpfel", true);
+        assert_eq!(matcher.len(), 2);
+
+        // A case-sensitive search still tells the cases apart.
+        matcher.update_query("привет", false);
+        assert_eq!(matcher.len(), 1);
+
+        // Whole-word search applies to these matches too.
+        matcher.update(&Rope::from("Été été étés"));
+        matcher.update_query("été", true);
+        matcher.set_whole_word(true);
+        assert_eq!(matcher.matched_ranges().as_ref(), &vec![0..5, 6..11]);
+    }
+
+    #[test]
+    fn whole_word_keeps_later_valid_overlapping_match() {
+        // "a-a-" overlaps itself. The first occurrence ends before a word
+        // character, but the second is a whole word; filtering only the
+        // non-overlapping scan would miss it.
+        assert_eq!(whole_word_ranges("a-a-a-", "a-a-"), vec![2..6]);
+    }
+
+    #[test]
+    fn whole_word_persists_across_query_edits_and_combines_with_case_mode() {
+        let text = "Cat cat CAT catalog";
+        let mut matcher = SearchMatcher::new();
+        matcher.update(&Rope::from(text));
+        matcher.update_query("cat", true);
+        assert_eq!(matcher.len(), 4);
+        matcher.set_whole_word(true);
+        assert!(matcher.is_whole_word());
+        assert_eq!(matcher.matched_ranges().as_ref(), &[0..3, 4..7, 8..11]);
+
+        matcher.update_query("Cat", false);
+        assert!(matcher.is_whole_word());
+        assert_eq!(matcher.matched_ranges().as_ref(), &[0..3]);
+
+        matcher.update_query("cat", true);
+        assert_eq!(matcher.matched_ranges().as_ref(), &[0..3, 4..7, 8..11]);
+
+        matcher.set_whole_word(false);
+        assert_eq!(
+            matcher.matched_ranges().as_ref(),
+            &[0..3, 4..7, 8..11, 12..15]
+        );
     }
 }
