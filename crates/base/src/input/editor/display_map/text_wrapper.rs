@@ -134,9 +134,9 @@ fn measured_wrap_boundaries(
 
 /// [`measured_wrap`] for printable ASCII in a font whose widths come from `widths`.
 ///
-/// A byte is a character here, and the lookup equals the shaped width. Widths also grow with
-/// every character, so a line that fits whole needs no search: every prefix the search would
-/// probe fits too, and the widest of them is the whole line.
+/// A byte is a character here, and the lookup equals the shaped width up to rounding. Widths also
+/// grow with every character, so a line that fits whole needs no search: every prefix the search
+/// would probe fits too, and the widest of them is the whole line.
 fn monospace_wrap(
     text: &str,
     width: Pixels,
@@ -3320,6 +3320,7 @@ mod tests {
             cursor_bounds: None,
             text_align: TextAlign::Left,
             content_width: px(0.),
+            masked: false,
         }
     }
 
@@ -3670,6 +3671,7 @@ mod tests {
             cursor_bounds: None,
             text_align: TextAlign::Left,
             content_width: px(0.),
+            masked: false,
         };
 
         assert_eq!(
