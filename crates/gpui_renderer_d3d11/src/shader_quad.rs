@@ -1,4 +1,4 @@
-use std::{ffi::CString, mem, ptr, slice, sync::Arc};
+use std::{cell::RefCell, ffi::CString, mem, ptr, rc::Rc, slice};
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{
@@ -7,7 +7,6 @@ use gpui::{
 };
 use gpui_shader::{ShaderModule, ShaderQuadInstance, hlsl};
 use gpui_util::collections::FxHashMap;
-use parking_lot::Mutex;
 use windows::{
     Win32::Graphics::{
         Direct3D::{
@@ -28,7 +27,7 @@ use windows::{
 const MAX_TEXTURE_DIMENSION: i32 = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32;
 const INSTANCE_BUFFER_SIZE: usize = mem::size_of::<ShaderQuadInstance>().next_multiple_of(16);
 
-pub(crate) struct DirectXTextures(Mutex<TexturesState>);
+pub(crate) struct DirectXTextures(RefCell<TexturesState>);
 
 struct TexturesState {
     device: ID3D11Device,
@@ -47,7 +46,7 @@ struct Texture {
 
 impl DirectXTextures {
     fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        Self(Mutex::new(TexturesState {
+        Self(RefCell::new(TexturesState {
             device: device.clone(),
             device_context: device_context.clone(),
             generation: 0,
@@ -57,7 +56,7 @@ impl DirectXTextures {
     }
 
     pub(crate) fn release_removed(&self) {
-        let mut state = self.0.lock();
+        let mut state = self.0.borrow_mut();
         let removals = mem::take(&mut state.pending_removals);
         for id in removals {
             state.textures.remove(&id);
@@ -65,7 +64,7 @@ impl DirectXTextures {
     }
 
     fn handle_device_lost(&self, device: &ID3D11Device, device_context: &ID3D11DeviceContext) {
-        let mut state = self.0.lock();
+        let mut state = self.0.borrow_mut();
         state.device = device.clone();
         state.device_context = device_context.clone();
         state.textures.clear();
@@ -75,7 +74,7 @@ impl DirectXTextures {
 
     fn view(&self, id: TextureId) -> Option<ID3D11ShaderResourceView> {
         self.0
-            .lock()
+            .borrow()
             .textures
             .get(&id)
             .map(|texture| texture.view.clone())
@@ -91,7 +90,7 @@ impl PlatformTextures for DirectXTextures {
                 && size.height.0 <= MAX_TEXTURE_DIMENSION,
             "texture size {size:?} is outside 1..={MAX_TEXTURE_DIMENSION}"
         );
-        let mut state = self.0.lock();
+        let mut state = self.0.borrow_mut();
         let (texture, view) = create_texture(
             &state.device,
             size.width.0 as u32,
@@ -120,7 +119,7 @@ impl PlatformTextures for DirectXTextures {
         bytes: &[u8],
         bytes_per_row: usize,
     ) -> Result<()> {
-        let state = self.0.lock();
+        let state = self.0.borrow();
         let texture = state
             .textures
             .get(&id)
@@ -177,16 +176,16 @@ impl PlatformTextures for DirectXTextures {
     }
 
     fn remove(&self, id: TextureId) {
-        self.0.lock().pending_removals.push(id);
+        self.0.borrow_mut().pending_removals.push(id);
     }
 
     fn generation(&self) -> u64 {
-        self.0.lock().generation
+        self.0.borrow().generation
     }
 
     fn gpu_context(&self) -> Option<GpuContext> {
         Some(GpuContext::Direct3D11 {
-            device: self.0.lock().device.clone(),
+            device: self.0.borrow_mut().device.clone(),
         })
     }
 
@@ -194,7 +193,7 @@ impl PlatformTextures for DirectXTextures {
         let ExternalTexture::Direct3D11(texture) = texture else {
             anyhow::bail!("only Direct3D 11 textures can be imported here");
         };
-        let mut state = self.0.lock();
+        let mut state = self.0.borrow_mut();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `desc` is a valid out pointer for the texture's description.
         let owner = unsafe {
@@ -309,7 +308,7 @@ struct DeviceObjects {
 }
 
 pub(crate) struct ShaderQuads {
-    textures: Arc<DirectXTextures>,
+    textures: Rc<DirectXTextures>,
     supported: bool,
     objects: DeviceObjects,
     pipelines: FxHashMap<u64, Option<Pipeline>>,
@@ -319,7 +318,7 @@ pub(crate) struct ShaderQuads {
 impl ShaderQuads {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<Self> {
         Ok(Self {
-            textures: Arc::new(DirectXTextures::new(device, device_context)),
+            textures: Rc::new(DirectXTextures::new(device, device_context)),
             supported: is_supported(device),
             objects: DeviceObjects::new(device)?,
             pipelines: FxHashMap::default(),
@@ -331,9 +330,9 @@ impl ShaderQuads {
         self.textures.release_removed();
     }
 
-    pub(crate) fn textures(&self) -> Option<Arc<dyn PlatformTextures>> {
+    pub(crate) fn textures(&self) -> Option<Rc<dyn PlatformTextures>> {
         self.supported
-            .then(|| self.textures.clone() as Arc<dyn PlatformTextures>)
+            .then(|| self.textures.clone() as Rc<dyn PlatformTextures>)
     }
 
     pub(crate) fn handle_device_lost(
@@ -612,7 +611,7 @@ mod tests {
         PlatformHeadlessRenderer, PlatformTextures, Quad, Render, ScaledPixels, Scene,
         ShaderProgram, Styled as _, TextureFormat, Window, canvas, point, px, rgb, size,
     };
-    use std::sync::Arc;
+    use std::{rc::Rc, sync::Arc};
     use windows::Win32::Graphics::{
         Direct3D11::*,
         Dxgi::Common::{
@@ -634,7 +633,7 @@ mod tests {
         D3D11HeadlessRenderer::new().unwrap()
     }
 
-    fn textures(renderer: &D3D11HeadlessRenderer) -> Arc<dyn PlatformTextures> {
+    fn textures(renderer: &D3D11HeadlessRenderer) -> Rc<dyn PlatformTextures> {
         renderer
             .textures()
             .expect("shader quads need feature level 11_0")
@@ -681,9 +680,21 @@ mod tests {
         side: i32,
     ) -> image::RgbaImage {
         scene.finish();
-        renderer
-            .render_scene_to_image(scene, size(DevicePixels(side), DevicePixels(side)))
-            .unwrap()
+        rgba(
+            renderer
+                .render_scene_to_image(scene, size(DevicePixels(side), DevicePixels(side)))
+                .unwrap(),
+        )
+    }
+
+    fn rgba(image: gpui::BgraImage) -> image::RgbaImage {
+        let size = image.size();
+        let rgba = image
+            .pixels()
+            .iter()
+            .flat_map(|&[blue, green, red, alpha]| [red, green, blue, alpha])
+            .collect();
+        image::RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, rgba).unwrap()
     }
 
     fn full_scene(program: &ShaderProgram, side: f32, textures: &[gpui::TextureId]) -> Scene {
@@ -1174,7 +1185,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let image = cx.capture_screenshot(window.into()).unwrap();
+        let image = rgba(cx.capture_screenshot(window.into()).unwrap());
         assert!(image.width() > 0);
         assert!(
             image.pixels().all(|pixel| pixel.0 == [0, 0, 255, 255]),

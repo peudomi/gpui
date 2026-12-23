@@ -817,6 +817,7 @@ impl VirtualList {
         let handle = self.scroll_handle.base_handle.clone();
         let key = self.scroll_handle.scroll_key();
         let id = hitbox.id;
+        let viewport_size = hitbox.bounds.size;
         // Registered before the base paints: capture runs before the
         // children claim, and bubble runs after the base's own handler.
         window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
@@ -828,7 +829,7 @@ impl VirtualList {
                 // Give up a claim this list still holds from an earlier
                 // event, so a packet it declines is not stopped in bubble.
                 let _ = crate::scroll_bounce::claimed_around(id, window, cx);
-                let delta = event.delta.pixel_delta(window.line_height());
+                let delta = event.delta.pixel_delta(window.line_height(), viewport_size);
                 let along = if axis.is_vertical() {
                     delta.y.abs() >= delta.x.abs()
                 } else {

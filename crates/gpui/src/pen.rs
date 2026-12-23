@@ -707,6 +707,7 @@ mod test {
         window
             .update(cx, |view, window, cx| window.focus(&view.focus_handle, cx))
             .unwrap();
+        cx.run_frame();
         window
             .update(cx, |_, window, cx| {
                 window.dispatch_event(

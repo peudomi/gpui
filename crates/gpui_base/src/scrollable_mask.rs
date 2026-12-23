@@ -511,7 +511,7 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
                     }
 
                     let mut offset = scroll_handle.offset();
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let mut delta = event.delta.pixel_delta(line_height, bounds.size);
 
                     // A plain mouse wheel's vertical lines move the scroller
                     // sideways; once it is at its edge the parent scrolls
