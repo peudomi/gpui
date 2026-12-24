@@ -87,7 +87,8 @@ impl ResizablePanelGroup {
     where
         I: Into<ResizablePanel>,
     {
-        self.children = panels.into_iter().map(|panel| panel.into()).collect();
+        self.children
+            .extend(panels.into_iter().map(|panel| panel.into()));
         self
     }
 
@@ -502,7 +503,9 @@ impl Element for ResizePanelGroupElement {
                 };
 
                 state.update(cx, |state, cx| {
-                    let panel = state.panels.get(ix).expect("BUG: invalid panel index");
+                    let Some(panel) = state.panels.get(ix) else {
+                        return;
+                    };
 
                     match axis {
                         Axis::Horizontal => state.resize_panel_at_handle(
