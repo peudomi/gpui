@@ -18,12 +18,10 @@ use gpui::{
     PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
     TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowInsets, WindowParams, WindowVisibility, px, size,
+    WindowInsets, WindowParams, WindowVisibility, px, size,
 };
-use gpui_platform_apple::{
-    main_thread_marker,
-    metal_renderer::{Context as MetalContext, MetalRenderer},
-};
+use gpui_platform_apple::main_thread_marker;
+use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{
@@ -52,7 +50,6 @@ use std::{
     ffi::c_void,
     ptr::NonNull,
     rc::{Rc, Weak},
-    sync::Arc,
 };
 
 const KEYBOARD_DISMISS_DISTANCE: Pixels = px(24.);
@@ -301,7 +298,6 @@ pub(crate) struct IosWindowState {
     /// Callback for should close
     should_close_callback: CallbackSlot<Box<dyn FnMut() -> bool>>,
     /// Callback for hit test
-    hit_test_callback: CallbackSlot<Box<dyn FnMut() -> Option<WindowControlArea>>>,
     /// Callback for close
     close_callback: CallbackSlot<Box<dyn FnOnce()>>,
     /// Callback for appearance changes
@@ -471,7 +467,6 @@ impl IosWindow {
             resize_callback: CallbackSlot::default(),
             moved_callback: CallbackSlot::default(),
             should_close_callback: CallbackSlot::default(),
-            hit_test_callback: CallbackSlot::default(),
             close_callback: CallbackSlot::default(),
             appearance_changed_callback: CallbackSlot::default(),
             insets_changed_callback: CallbackSlot::default(),
@@ -822,6 +817,9 @@ impl IosWindowState {
     pub(super) fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
 
+        // Hover follows activation. Update it first so activation observers see both change.
+        self.hover_status_callback
+            .with(|callback| callback(is_active));
         self.active_status_callback
             .with(|callback| callback(is_active));
     }
@@ -1019,8 +1017,8 @@ impl PlatformWindow for IosWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        // Hover isn't really applicable on iOS
-        false
+        // The backend doesn't track the pointer, so hover follows activation.
+        self.is_active()
     }
 
     fn set_title(&mut self, _title: &str) {
@@ -1087,10 +1085,6 @@ impl PlatformWindow for IosWindow {
         self.should_close_callback.set(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.hit_test_callback.set(callback);
-    }
-
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
         self.close_callback.set(callback);
     }
@@ -1099,15 +1093,21 @@ impl PlatformWindow for IosWindow {
         self.appearance_changed_callback.set(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.renderer.lock().draw(scene);
+        gpui::DrawOutcome::Presented
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
+        self.renderer.lock().render_to_image(scene)
+    }
+
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.lock().sprite_atlas().clone()
     }
 
-    fn textures(&self) -> Option<Arc<dyn gpui::PlatformTextures>> {
+    fn textures(&self) -> Option<Rc<dyn gpui::PlatformTextures>> {
         Some(self.renderer.lock().textures().clone())
     }
 
@@ -1116,7 +1116,7 @@ impl PlatformWindow for IosWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        None
+        Some(self.renderer.lock().gpu_specs())
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {

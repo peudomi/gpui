@@ -5,7 +5,7 @@ use calloop::{
     generic::{FdWrapper, Generic},
 };
 use core::str;
-use gpui::{Capslock, GraphicalEnvironment};
+use gpui::{Capslock, ClipboardKind, GraphicalEnvironment};
 use gpui_util::{
     ResultExt as _,
     collections::{FxHashMap, FxHashSet},
@@ -58,7 +58,9 @@ use crate::linux::{
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
-use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
+use crate::linux::{
+    ImeInput, LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info,
+};
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
@@ -93,11 +95,13 @@ impl WindowRef {
         self.window.state.borrow().handle
     }
 
-    /// Whether the X server is presenting this window. Compositing window
-    /// managers rarely report `FULLY_OBSCURED`, so under them this is the
-    /// mapped state alone.
+    /// Compositing window managers can minimize a window without unmapping
+    /// it or sending a `VisibilityNotify`.
     fn visibility(&self) -> WindowVisibility {
-        if self.is_mapped && !matches!(self.last_visibility, Visibility::FULLY_OBSCURED) {
+        if self.is_mapped
+            && !self.is_hidden_by_wm()
+            && !matches!(self.last_visibility, Visibility::FULLY_OBSCURED)
+        {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -171,14 +175,14 @@ struct PointerDeviceState {
 struct ScrollAxisState {
     /// Valuator number for looking up this axis's scroll value.
     valuator_number: Option<u16>,
-    /// Conversion factor from scroll units to lines.
+    /// Conversion factor from raw 32.32 units to lines.
     multiplier: f32,
     /// Last scroll value for calculating scroll delta.
     ///
     /// This gets set to `None` whenever it might be invalid - when devices change or when window focus changes.
     /// The logic errs on the side of invalidating this, since the consequence is just skipping the delta of one scroll event.
     /// The consequence of not invalidating it can be large invalid deltas, which are much more user visible.
-    scroll_value: Option<f32>,
+    scroll_value: Option<i64>,
 }
 
 pub(crate) struct X11ClientState {
@@ -206,6 +210,9 @@ pub(crate) struct X11ClientState {
     pub(crate) xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
+    /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
+    /// indexed by screen. Each screen can have its own window manager.
+    net_moveresize_supported_by_screen: Rc<[bool]>,
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
@@ -419,8 +426,23 @@ impl X11Connection {
 
         let root = xcb_connection.setup().roots[0].root;
         let compositor_present = check_compositor_present(&xcb_connection, root);
-        let gtk_frame_extents_supported =
-            check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
+        let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
+        let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
+        let net_moveresize_supported_by_screen: Rc<[bool]> = xcb_connection
+            .setup()
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(index, screen)| {
+                // Screen 0's list was already read above; avoid a second round trip.
+                if index == 0 {
+                    supported_atoms.contains(&atoms._NET_MOVERESIZE_WINDOW)
+                } else {
+                    read_net_supported(&xcb_connection, &atoms, screen.root)
+                        .contains(&atoms._NET_MOVERESIZE_WINDOW)
+                }
+            })
+            .collect();
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
         log::info!(
             "x11: compositor present: {}, gtk_frame_extents_supported: {}",
@@ -527,6 +549,7 @@ impl X11Connection {
                 xcb_connection,
                 xkb_device_id,
                 client_side_decorations_supported,
+                net_moveresize_supported_by_screen,
                 x_root_index,
                 resource_database,
                 atoms,
@@ -626,6 +649,15 @@ impl X11Client {
                         }
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                             // noop, X11 manages this for us.
+                        }
+                        XDPEvent::TextRenderingMode(mode) => {
+                            if client.with_common(|common| {
+                                common.text_system.set_system_rendering_mode(mode)
+                            }) {
+                                for window in client.0.borrow().windows.values() {
+                                    window.window.request_redraw();
+                                }
+                            }
                         }
                         XDPEvent::TextScaleFactor(_) => {
                             // noop, the desktop already folds this into `Xft.dpi`, which
@@ -798,14 +830,9 @@ impl X11Client {
             }
 
             for x_window in windows_to_refresh {
-                let window = self
-                    .0
-                    .borrow()
-                    .windows
-                    .get(&x_window)
-                    .and_then(|window| window.is_mapped.then(|| window.window.clone()));
-                if let Some(window) = window {
+                if let Some(window) = self.get_window(x_window) {
                     window.refresh(RequestFrameOptions {
+                        bypass_inactive_throttling: false,
                         require_presentation: true,
                         force_render: false,
                         signal_at: PlatformFrameSignal::capture(Instant::now),
@@ -961,13 +988,21 @@ impl X11Client {
                     window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited {}));
                     self.0.borrow_mut().xdnd_state = Xdnd::default();
                 } else if event.type_ == state.atoms.XdndPosition {
+                    // XdndPosition carries the root coordinates reported by the source.
+                    // The pointer may have moved by the time we process this message.
+                    let root = state.xcb_connection.setup().roots[state.x_root_index].root;
                     if let Ok(pos) = get_reply(
-                        || "Failed to query pointer position",
-                        state.xcb_connection.query_pointer(event.window),
+                        || "Failed to translate XDnD position",
+                        state.xcb_connection.translate_coordinates(
+                            root,
+                            event.window,
+                            (arg2 >> 16) as i16,
+                            arg2 as i16,
+                        ),
                     ) {
                         state.xdnd_state.position = Point::new(
-                            px(pos.win_x as f32 / state.scale_factor),
-                            px(pos.win_y as f32 / state.scale_factor),
+                            px(pos.dst_x as f32 / state.scale_factor),
+                            px(pos.dst_y as f32 / state.scale_factor),
                         );
                     }
                     if !state.xdnd_state.retrieved {
@@ -1059,8 +1094,9 @@ impl X11Client {
                     },
                 };
                 let window = self.get_window(event.window)?;
+                let is_synthetic = (event.response_type & 0x80) != 0;
                 window
-                    .set_bounds(bounds)
+                    .set_bounds(bounds, is_synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
             }
@@ -1070,6 +1106,9 @@ impl X11Client {
                     .property_notify(event)
                     .context("X11: Failed to handle property notify")
                     .log_err();
+                if event.atom == self.0.borrow().atoms._NET_WM_STATE {
+                    handle_visibility_changed(self.0.borrow_mut(), event.window);
+                }
             }
             Event::FocusIn(event) => {
                 let window = self.get_window(event.event)?;
@@ -1096,7 +1135,7 @@ impl X11Client {
                 state.restore_cursor_after_hide();
                 drop(state);
                 self.reset_ime();
-                window.handle_ime_delete();
+                window.handle_ime(ImeInput::DeleteText);
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
@@ -1192,17 +1231,17 @@ impl X11Client {
                                 let pre_edit =
                                     state.pre_edit_text.clone().unwrap_or(String::default());
                                 drop(state);
-                                window.handle_ime_preedit(pre_edit);
+                                window.handle_ime(ImeInput::SetMarkedText(pre_edit, None));
                                 state = self.0.borrow_mut();
                             }
                             xkbc::Status::Cancelled => {
                                 let pre_edit = state.pre_edit_text.take();
                                 drop(state);
                                 if let Some(pre_edit) = pre_edit {
-                                    window.handle_ime_commit(pre_edit);
+                                    window.handle_ime(ImeInput::InsertText(pre_edit));
                                 }
                                 if let Some(current_key) = keystroke_underlying_dead_key(keysym) {
-                                    window.handle_ime_preedit(current_key);
+                                    window.handle_ime(ImeInput::SetMarkedText(current_key, None));
                                 }
                                 state = self.0.borrow_mut();
                                 compose_state.feed(keysym);
@@ -1257,14 +1296,14 @@ impl X11Client {
                 if state.composing && state.ximc.is_some() {
                     drop(state);
                     self.reset_ime();
-                    window.handle_ime_unmark();
+                    window.handle_ime(ImeInput::UnmarkText);
                     state = self.0.borrow_mut();
                 } else if let Some(text) = state.pre_edit_text.take() {
                     if let Some(compose_state) = state.compose_state.as_mut() {
                         compose_state.reset();
                     }
                     drop(state);
-                    window.handle_ime_commit(text);
+                    window.handle_ime(ImeInput::CommitOnPointerPress(text));
                     state = self.0.borrow_mut();
                 }
                 match button_or_scroll_from_event_detail(event.detail) {
@@ -1576,7 +1615,7 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         state.composing = false;
         drop(state);
-        window.handle_ime_commit(text);
+        window.handle_ime(ImeInput::InsertText(text));
         Some(())
     }
 
@@ -1590,7 +1629,7 @@ impl X11Client {
         let (mut ximc, xim_handler) = state.take_xim()?;
         state.composing = !text.is_empty();
         drop(state);
-        window.handle_ime_preedit(text);
+        window.handle_ime(ImeInput::from_xim_preedit(text));
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = ximc
@@ -1701,6 +1740,7 @@ impl X11Client {
 
         let xcb_connection = state.xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
+        let net_moveresize_supported_by_screen = state.net_moveresize_supported_by_screen.clone();
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
@@ -1721,6 +1761,7 @@ impl X11Client {
             params,
             &xcb_connection,
             client_side_decorations_supported,
+            &net_moveresize_supported_by_screen,
             x_root_index,
             x_window,
             &atoms,
@@ -1828,56 +1869,37 @@ impl X11Client {
         );
     }
 
-    pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
-        let state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                clipboard::ClipboardKind::Primary,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11 Failed to write to clipboard (primary)")
-            .log_with_level(log::Level::Debug);
-    }
-
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    pub(crate) fn write_clipboard(&self, kind: ClipboardKind, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
         state
             .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                clipboard::ClipboardKind::Clipboard,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11: Failed to write to clipboard (clipboard)")
+            .set(&item, kind, clipboard::WaitConfig::None)
+            .with_context(|| format!("X11: Failed to write to clipboard ({kind:?})"))
             .log_with_level(log::Level::Debug);
-        state.clipboard_item.replace(item);
+        match kind {
+            ClipboardKind::Standard => state.clipboard_item = Some(item),
+            ClipboardKind::Primary => {}
+        }
     }
 
-    pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
+    pub(crate) fn read_clipboard(
+        &self,
+        kind: ClipboardKind,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
-        state
-            .clipboard
-            .get_any(clipboard::ClipboardKind::Primary)
-            .context("X11: Failed to read from clipboard (primary)")
-            .log_with_level(log::Level::Debug)
-    }
-
-    pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
-        let state = self.0.borrow_mut();
-        // if the last copy was from this app, return our cached item
-        // which has metadata attached.
-        if state
-            .clipboard
-            .is_owner(clipboard::ClipboardKind::Clipboard)
-        {
-            return state.clipboard_item.clone();
+        match kind {
+            // if the last copy was from this app, return our cached item
+            // which has metadata attached.
+            ClipboardKind::Standard if state.clipboard.is_owner(kind) => {
+                return state.clipboard_item.clone();
+            }
+            ClipboardKind::Standard | ClipboardKind::Primary => {}
         }
         state
             .clipboard
-            .get_any(clipboard::ClipboardKind::Clipboard)
-            .context("X11: Failed to read from clipboard (clipboard)")
+            .get_any(kind, preferences)
+            .with_context(|| format!("X11: Failed to read from clipboard ({kind:?})"))
             .log_with_level(log::Level::Debug)
     }
 
@@ -2069,6 +2091,7 @@ impl X11ClientState {
                             let window = window.window.clone();
                             drop(state);
                             window.refresh(RequestFrameOptions {
+                                bypass_inactive_throttling: false,
                                 require_presentation: false,
                                 force_render: false,
                                 signal_at: PlatformFrameSignal::capture(|| instant),
@@ -2235,7 +2258,7 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     Duration::from_micros(micros)
 }
 
-/// Applies a mapped/obscured change to the refresh loop and reports the
+/// Applies a visibility change to the refresh loop and reports the
 /// resulting visibility to the window. Consumes the client borrow because the
 /// visibility callback re-enters GPUI.
 fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xproto::Window) {
@@ -2243,14 +2266,16 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
     let Some(window_ref) = state.windows.get(&x_window) else {
         return;
     };
+    let is_mapped = window_ref.is_mapped;
     let visibility = window_ref.visibility();
     let window = window_ref.window.clone();
     drop(state);
+    window.set_mapped(is_mapped);
     window.set_visibility(visibility);
 }
 
-fn fp3232_to_f32(value: xinput::Fp3232) -> f32 {
-    value.integral as f32 + value.frac as f32 / u32::MAX as f32
+fn fp3232_bits(value: xinput::Fp3232) -> i64 {
+    (i64::from(value.integral) << 32) | i64::from(value.frac)
 }
 
 fn detect_compositor_gpu(
@@ -2345,11 +2370,11 @@ fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window
     method1 || method2 || method3
 }
 
-fn check_gtk_frame_extents_supported(
+fn read_net_supported(
     xcb_connection: &XCBConnection,
     atoms: &XcbAtoms,
     root: xproto::Window,
-) -> bool {
+) -> Vec<u32> {
     let Some(supported_atoms) = get_reply(
         || "Failed to get _NET_SUPPORTED",
         xcb_connection.get_property(
@@ -2362,16 +2387,14 @@ fn check_gtk_frame_extents_supported(
         ),
     )
     .log_with_level(Level::Debug) else {
-        return false;
+        return Vec::new();
     };
 
-    let supported_atom_ids: Vec<u32> = supported_atoms
+    supported_atoms
         .value
         .chunks_exact(4)
         .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-        .collect();
-
-    supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
+        .collect()
 }
 
 fn xdnd_enter_atom(
@@ -2520,7 +2543,7 @@ fn scroll_data_to_axis_state(
 ) -> ScrollAxisState {
     ScrollAxisState {
         valuator_number: Some(data.number),
-        multiplier: SCROLL_LINES / fp3232_to_f32(data.increment),
+        multiplier: SCROLL_LINES / fp3232_bits(data.increment) as f32,
         scroll_value: old_axis_state_with_valid_scroll_value.and_then(|state| state.scroll_value),
     }
 }
@@ -2558,10 +2581,12 @@ fn get_axis_scroll_delta_and_update_state(
 ) -> Option<f32> {
     let axis_index = get_valuator_axis_index(&event.valuator_mask, axis.valuator_number?)?;
     if let Some(axis_value) = event.axisvalues.get(axis_index) {
-        let new_scroll = fp3232_to_f32(*axis_value);
+        // XInput reports cumulative positions. Rounding them to f32 before
+        // subtraction loses small wheel movements as the position grows.
+        let new_scroll = fp3232_bits(*axis_value);
         let delta_scroll = axis
             .scroll_value
-            .map(|old_scroll| (old_scroll - new_scroll) * axis.multiplier);
+            .map(|old_scroll| old_scroll.wrapping_sub(new_scroll) as f32 * axis.multiplier);
         axis.scroll_value = Some(new_scroll);
         delta_scroll
     } else {
@@ -2898,6 +2923,39 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_scroll_at_large_valuator_positions() {
+        let mut pointer = PointerDeviceState {
+            horizontal: ScrollAxisState::default(),
+            vertical: scroll_data_to_axis_state(
+                &xinput::DeviceClassDataScroll {
+                    number: 3,
+                    scroll_type: xinput::ScrollType::VERTICAL,
+                    flags: xinput::ScrollFlags::default(),
+                    increment: xinput::Fp3232 {
+                        integral: 1,
+                        frac: 0,
+                    },
+                },
+                None,
+            ),
+        };
+        let mut motion = |step: u32| {
+            let mut event = xinput::MotionEvent::default();
+            event.valuator_mask = vec![1 << 3];
+            event.axisvalues = vec![xinput::Fp3232 {
+                integral: (1 << 21) + (step / 8) as i32,
+                frac: (step % 8) << 29,
+            }];
+            get_scroll_delta_and_update_state(&mut pointer, &event).map(|delta| delta.y)
+        };
+        assert_eq!(motion(0), None);
+        for step in 1..=8 {
+            assert_eq!(motion(step), Some(-SCROLL_LINES / 8.0));
+        }
+        assert_eq!(motion(7), Some(SCROLL_LINES / 8.0));
+    }
 
     #[test]
     fn xdnd_enter_prefers_uri_list_for_inline_and_property_offers() {

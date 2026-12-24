@@ -17,13 +17,13 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, ForegroundExecutor,
-    GestureTuning, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
-    ThermalState, WindowAppearance, WindowParams, px,
+    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
+    ForegroundExecutor, GestureTuning, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode,
+    Result, Task, ThermalState, WindowAppearance, WindowParams, px,
 };
 use gpui_platform_apple::{
-    AppleDispatcher, keychain, main_thread_marker,
+    AppleActivity, AppleDispatcher, keychain, main_thread_marker,
     process_info::{self, ProcessInfoObserver},
 };
 use objc2::{MainThreadOnly, rc::Retained, runtime::ProtocolObject};
@@ -216,6 +216,11 @@ impl Platform for IosPlatform {
         super::application::run(&self.0, on_finish_launching);
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        // The system decides when an iOS app terminates.
+        false
+    }
+
     fn quit(&self) {
         // iOS apps cannot programmatically quit - they can only be terminated by the user
         // or the system. We can suspend to background though.
@@ -229,10 +234,6 @@ impl Platform for IosPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {
         self.dismiss_presented_browser();
-    }
-
-    fn hide(&self) {
-        // iOS apps cannot hide themselves
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -362,6 +363,10 @@ impl Platform for IosPlatform {
         // iOS handles app reopening through scene lifecycle
     }
 
+    fn prevent_app_nap(&self, reason: &str) -> gpui::ActivityGuard {
+        AppleActivity::prevent_app_nap(reason)
+    }
+
     fn prevent_idle_sleep(&self, _reason: &str) -> Task<Result<gpui::ActivityGuard>> {
         Task::ready(Err(anyhow!(
             "Idle sleep prevention is not implemented for iOS"
@@ -401,14 +406,16 @@ impl Platform for IosPlatform {
         true // iOS always auto-hides scrollbars
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        let ClipboardKind::Standard = kind;
         let pasteboard = UIPasteboard::generalPasteboard();
         if let Some(text) = item.text() {
             unsafe { pasteboard.setString(Some(&NSString::from_str(&text))) };
         }
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        let ClipboardKind::Standard = kind;
         let pasteboard = UIPasteboard::generalPasteboard();
         Some(ClipboardItem::new_string(
             unsafe { pasteboard.string() }?.to_string(),
@@ -423,6 +430,24 @@ impl Platform for IosPlatform {
             .foreground_executor
             .background_executor()
             .spawn(async move { Ok(keychain::write_credentials(&url, &username, &password)?) })
+    }
+
+    fn write_credentials_if_not_exists(
+        &self,
+        url: &str,
+        username: &str,
+        password: &[u8],
+    ) -> Task<Result<bool>> {
+        let url = url.to_string();
+        let username = username.to_string();
+        let password = password.to_vec();
+        self.foreground_executor()
+            .background_executor()
+            .spawn(async move {
+                Ok(keychain::write_credentials_if_not_exists(
+                    &url, &username, &password,
+                )?)
+            })
     }
 
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {

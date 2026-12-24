@@ -1220,6 +1220,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         // around it; its own listener scrolls it in the bubble phase.
         window.on_mouse_event({
             let state = self.state.clone();
+            let viewport_size = hitbox.bounds.size;
             let hitbox = hitbox.id;
             move |event: &gpui::ScrollEvent, phase, window, cx| {
                 crate::scroll_bounce::observe_scroll(event, phase, window, cx);
@@ -1246,7 +1247,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     .last_layout
                     .as_ref()
                     .map_or(window.line_height(), |layout| layout.line_height);
-                let delta = event.delta.pixel_delta(line_height);
+                let delta = event.delta.pixel_delta(line_height, viewport_size);
                 let now = cx.background_executor().now();
                 let claimed_around = crate::scroll_bounce::claimed_around(hitbox, window, cx);
                 let (takes, held) = state.update(cx, |state, cx| {

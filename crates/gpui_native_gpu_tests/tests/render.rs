@@ -147,6 +147,11 @@ fn pixel(data: &TextureData, x: u32, y: u32) -> [u8; 4] {
     data.bytes[index..index + 4].try_into().unwrap()
 }
 
+fn screenshot_pixel(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
+    let [blue, green, red, alpha] = image.pixels()[(y * image.size().width.0 as u32 + x) as usize];
+    [red, green, blue, alpha]
+}
+
 #[test]
 fn msaa_mesh_resolves_with_depth_testing() {
     let device = device();
@@ -412,10 +417,10 @@ fn imported_and_readback_paths_match_byte_for_byte() {
                 .unwrap()
         })
         .unwrap();
-    for y in 0..SIDE.min(image.height()) {
-        for x in 0..SIDE.min(image.width()) {
+    for y in 0..SIDE.min(image.size().height.0 as u32) {
+        for x in 0..SIDE.min(image.size().width.0 as u32) {
             assert_eq!(
-                image.get_pixel(x, y).0,
+                screenshot_pixel(&image, x, y),
                 pixel(&readback, x, y),
                 "pixel {x},{y}"
             );
@@ -542,10 +547,10 @@ fn imported_mipmapped_textures_show_the_level_a_shader_loads() {
         })
         .unwrap();
     assert_ne!(level.bytes[..4], level.bytes[4..8]);
-    for y in 0..SIDE.min(image.height()) {
-        for x in 0..SIDE.min(image.width()) {
+    for y in 0..SIDE.min(image.size().height.0 as u32) {
+        for x in 0..SIDE.min(image.size().width.0 as u32) {
             assert_eq!(
-                image.get_pixel(x, y).0,
+                screenshot_pixel(&image, x, y),
                 pixel(&level, x, y),
                 "pixel {x},{y}"
             );

@@ -97,11 +97,12 @@ fn paint_stack(
 
     let image = Bounds::new(at(216., 12.), size(px(128.), px(64.)));
     window
-        .paint_image(image, image, Corners::default(), bars.clone(), 0, false)
+        .paint_image(image, image, Corners::default(), 0., bars.clone(), 0, false)
         .expect("painting the color bars");
     window.paint_drop_shadows(
         Bounds::new(at(280., 20.), size(px(72.), px(48.))),
         Corners::all(px(8.)),
+        0.,
         &[BoxShadow::new(px(0.), px(0.), rgb(0x000000).alpha(0.6).into()).blur_radius(px(5.))],
     );
 }

@@ -3196,7 +3196,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .as_ref()
             .map(|layout| layout.line_height)
             .unwrap_or(window.line_height());
-        let delta = event.delta.pixel_delta(line_height);
+        let delta = event.delta.pixel_delta(line_height, self.input_bounds.size);
         let now = cx.background_executor().now();
 
         // An event the text declines scrolls the areas around it instead.
