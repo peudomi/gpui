@@ -99,6 +99,7 @@ actions!(
         Outdent,
         IndentInline,
         OutdentInline,
+        ToggleComments,
         MoveUp,
         MoveDown,
         MoveLeft,
@@ -138,6 +139,8 @@ actions!(
         Search,
         Replace,
         GoToDefinition,
+        /// Opens a field to rename the symbol at the caret of an editor.
+        Rename,
     ]
 );
 
@@ -2825,6 +2828,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         // An open hover popover is the topmost surface; closing it is all
         // this Escape does.
         if hover_open {
+            return;
+        }
+
+        if M::leave_snippets(self, cx) {
             return;
         }
 
@@ -5650,11 +5657,31 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Open an undo step for an edit that reaches one cursor, when a snippet has
+    /// the tab stop there in other places too. Returns whether it did;
+    /// [`Self::finish_repeated_edit`] brings the edit to those places.
+    fn begin_repeated_edit(&mut self) -> bool {
+        if !M::is_in_repeated_stop(self) {
+            return false;
+        }
+        let selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
+        self.undo_manager.begin_transaction();
+        self.undo_manager
+            .record_selections(selections.clone(), selections);
+        true
+    }
+
+    fn finish_repeated_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        M::repeat_snippet_stop(self, window, cx);
+        self.undo_manager.commit_transaction();
+    }
+
     /// Apply an accepted completion and the edits that come with it, such as an
     /// import at the top of the file, as one undo step.
     ///
     /// `additional` must not overlap `range`. Text it inserts right at the start
-    /// of `range` goes before the completed word. The cursor ends after the word.
+    /// of `range` goes before the completed word. The cursor ends after the word,
+    /// and so does one in every other place of a repeated tab stop.
     pub(crate) fn replace_completion(
         &mut self,
         range: Range<usize>,
@@ -5666,6 +5693,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.is_editable() {
             return;
         }
+        let repeats = self.begin_repeated_edit();
         self.selections.remove_all_but_active();
         let selection_before = *self.active_selection();
         let mut cursor = range.start + new_text.len();
@@ -5687,6 +5715,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             vec![selection_before],
             self.selections.iter().copied().collect(),
         );
+        if repeats {
+            self.finish_repeated_edit(window, cx);
+        }
     }
 
     /// Replacing the whole text can change how many digits the line-number gutter shows, and so
@@ -5867,12 +5898,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .map(|range| self.range_to_utf16(&range.into()))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let had_marked_range = self.ime_marked_range.take().is_some();
         // Only a composition has a transaction to close. Platforms also send this
         // without one, and committing then would close a group the host opened.
         if had_marked_range {
-            self.undo_manager.commit_transaction();
+            self.finish_repeated_edit(window, cx);
         }
         // Unmarking keeps the preedit as committed text, which marked edits
         // never reported. Android keyboards compose every word and often end
@@ -5972,6 +6003,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 self.replace_text_in_ranges(&edits, window, cx);
                 self.undo_manager.commit_transaction();
             } else {
+                let repeats = self.begin_repeated_edit();
                 if range_utf16.is_some() {
                     self.selections.remove_all_but_active();
                 }
@@ -6001,6 +6033,9 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                         window,
                         cx,
                     );
+                }
+                if repeats {
+                    self.finish_repeated_edit(window, cx);
                 }
             }
             if ends_composition {
@@ -6169,6 +6204,10 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             // side; its no-op transaction must not reconnect those gestures.
             self.undo_manager.break_transaction_coalescing();
             self.undo_manager.begin_transaction();
+            // Undo brings back every cursor, not only the one composed at.
+            let selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
+            self.undo_manager
+                .record_selections(selections.clone(), selections);
         }
 
         // Collapse any extra cursors so we never leave stale secondary cursors behind.
@@ -6281,7 +6320,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             );
         }
         if new_text.is_empty() {
-            self.undo_manager.commit_transaction();
+            self.finish_repeated_edit(window, cx);
         }
         cx.notify();
     }
@@ -9470,6 +9509,95 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[gpui::test]
+    fn test_regex_search_replaces_each_match_once_with_literal_text(cx: &mut TestAppContext) {
+        let input_view = InputView::<EditorMode>::new(cx);
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("a1 b2 a3", window, cx);
+                state.set_search_query(r"([a-z])\d", true, cx);
+                state.set_search_regex(true, cx);
+                // The replacement holds a match of its own, which is not
+                // replaced again.
+                for (ix, step) in ["$1 c0 b2 a3", "$1 c0 $1 c0 a3", "$1 c0 $1 c0 $1 c0"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert_eq!(state.search_session().matcher.current(), Some(ix));
+                    assert!(state.replace_current_search_match("$1 c0", window, cx));
+                    assert_eq!(state.text().to_string(), step);
+                }
+
+                state.set_value("one\r\n\r\ntwo\r\n", window, cx);
+                state.set_search_query("^.*$", true, cx);
+                assert_eq!(state.replace_all_search_matches("$0", window, cx), 2);
+                assert_eq!(state.text().to_string(), "$0\r\n\r\n$0\r\n");
+
+                // A pattern that matches no characters has nothing to replace.
+                state.set_search_query("^", true, cx);
+                assert!(!state.replace_current_search_match("> ", window, cx));
+                assert_eq!(state.replace_all_search_matches("> ", window, cx), 0);
+                assert_eq!(state.text().to_string(), "$0\r\n\r\n$0\r\n");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_open_search_finds_the_selected_text_with_regex_on(cx: &mut TestAppContext) {
+        let input_view = InputView::<EditorMode>::new(cx);
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("f(x)\r\n\ty f(x)\r\n\ty", window, cx);
+                state.set_search_regex(true, cx);
+                state.set_selected_range(0..8, cx);
+                state.open_search(false, cx);
+                let session = state.search_session();
+                assert_eq!(session.query, r"f\(x\)\r\n\ty");
+                assert_eq!(session.matcher.matched_ranges().as_ref(), &[0..8, 9..17]);
+
+                // The same selection keeps the current match.
+                state.next_search_match(cx);
+                state.open_search(false, cx);
+                assert_eq!(state.search_session().matcher.label(), "2/2");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_search_changes_look_at_text_edited_while_closed(cx: &mut TestAppContext) {
+        let input_view = InputView::<EditorMode>::new(cx);
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_search_query("b.r", true, cx);
+                state.close_search(cx);
+
+                state.set_value("ab.r b.r bar", window, cx);
+                state.set_search_whole_word(true, cx);
+                let matcher = &state.search_session().matcher;
+                assert_eq!(matcher.matched_ranges().as_ref(), &[5..8]);
+
+                state.set_value("bar abar b.r", window, cx);
+                state.set_search_regex(true, cx);
+                let matcher = &state.search_session().matcher;
+                assert_eq!(matcher.matched_ranges().as_ref(), &[0..3, 9..12]);
+
+                state.set_value("a foo", window, cx);
+                state.set_search_query("f.+", true, cx);
+                let matcher = &state.search_session().matcher;
+                assert_eq!(matcher.matched_ranges().as_ref(), &[2..5]);
+            });
+        });
     }
 
     #[gpui::test]
@@ -17067,6 +17195,233 @@ mod tests {
             assert!(
                 row.x_for_index(text.len()) < row.width,
                 "the end caret is not at the right edge"
+            );
+        });
+    }
+
+    /// The caret of an empty field stands where the field starts, whichever way
+    /// its placeholder reads, and so do the IME bounds.
+    #[gpui::test]
+    fn test_empty_caret_ignores_placeholder_direction(cx: &mut TestAppContext) {
+        use crate::LayoutDirection::{Ltr, Rtl};
+
+        /// How far the caret is from the left of the field and of its placeholder,
+        /// and where the placeholder's own first caret is.
+        fn caret<M: InputModeKind>(
+            input: &Entity<InputBaseState<M>>,
+            placeholder: &str,
+            direction: crate::LayoutDirection,
+            cx: &mut VisualTestContext,
+        ) -> (Pixels, Pixels, Pixels) {
+            cx.update(|window, cx| {
+                direction.set_global(cx);
+                input.update(cx, |state, cx| {
+                    state.set_placeholder(placeholder.to_string(), window, cx);
+                    state.focus(window, cx);
+                });
+                window.draw(cx).clear(cx);
+            });
+            let click = input.read_with(cx, |state, _| state.input_bounds.center());
+            cx.simulate_click(click, gpui::Modifiers::default());
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                input.update(cx, |state, cx| {
+                    assert_eq!(state.selected_range(), 0..0);
+                    let layout = state.last_layout.as_ref().unwrap();
+                    let line = &layout.lines[0];
+                    let row_x = line.row_x(0, layout.content_width);
+                    let own = line.wrapped_lines[0].x_for_index(0);
+                    let origin_x = layout.text_origin_x;
+                    let drawn = layout.cursor_bounds.unwrap().left();
+                    let bounds = state.last_bounds.unwrap();
+                    let ime = state.bounds_for_range(0..0, bounds, window, cx).unwrap();
+                    let range = state.range_to_bounds(&(0..0)).unwrap();
+                    assert_eq!(range.left(), ime.left());
+                    // A caret at the far right is drawn inside the field.
+                    assert!((drawn - ime.left()).abs() <= CURSOR_WIDTH, "{placeholder}");
+                    assert_eq!(state.scroll_offset().x, px(0.));
+                    let x = ime.left() - bounds.left() - origin_x;
+                    (x, x - row_x, own)
+                })
+            })
+        }
+
+        cx.update(crate::init);
+        let long = "بحث ".repeat(400);
+        let view = InputView::build(cx, |state| state);
+        let mut window = VisualTestContext::from_window(view.window_handle.into(), cx);
+        for placeholder in ["Search", "بحث", "חיפוש", "بحث Search", "Search بحث", &long]
+        {
+            for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+                view.input
+                    .update(&mut window, |state, cx| state.set_text_align(align, cx));
+                let (x, in_row, _) = caret(&view.input, placeholder, Ltr, &mut window);
+                assert!(in_row.abs() < px(1.), "{placeholder} {align:?}: {in_row:?}");
+                if align == TextAlign::Left {
+                    assert_eq!(x, px(0.), "{placeholder}");
+                }
+            }
+        }
+        // A right-to-left field starts at the right.
+        for placeholder in ["بحث", "חיפוש"] {
+            let (_, in_row, own) = caret(&view.input, placeholder, Rtl, &mut window);
+            assert!(
+                own > px(1.) && (in_row - own).abs() < px(1.),
+                "{placeholder}"
+            );
+        }
+
+        // Code reads left to right in any layout.
+        let view = InputView::build_editor(cx, |state| state);
+        let mut window = VisualTestContext::from_window(view.window_handle.into(), cx);
+        for direction in [Ltr, Rtl] {
+            let (x, ..) = caret(&view.input, "بحث\nSearch", direction, &mut window);
+            assert_eq!(x, px(0.), "{direction:?}");
+        }
+
+        // A text area starts at the edge its paragraph reads from.
+        let view = multi_line(cx);
+        let mut window = VisualTestContext::from_window(view.window_handle.into(), cx);
+        for direction in [Ltr, Rtl] {
+            let (x, ..) = caret(&view.input, "Search\nبحث", direction, &mut window);
+            assert_eq!(x, px(0.), "{direction:?}");
+            let (_, in_row, own) = caret(&view.input, "بحث\nSearch", direction, &mut window);
+            assert!(
+                own > px(1.) && (in_row - own).abs() < px(1.),
+                "{direction:?}"
+            );
+        }
+    }
+
+    /// A placeholder wider than its field ends in an ellipsis, each line on its
+    /// own, and is whole again once there is room. Typed text is never shortened.
+    #[gpui::test]
+    fn test_long_placeholder_ends_in_an_ellipsis(cx: &mut TestAppContext) {
+        use crate::LayoutDirection::{Ltr, Rtl};
+
+        /// The lines drawn in a field `width` wide, and whether they all fit in it.
+        fn drawn<M: InputModeKind>(
+            input: &Entity<InputBaseState<M>>,
+            width: Pixels,
+            cx: &mut VisualTestContext,
+        ) -> (Vec<String>, bool) {
+            cx.simulate_resize(size(width, px(100.)));
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let layout = input.read(cx).last_layout.as_ref().unwrap();
+                assert_eq!(layout.content_width, width);
+                let line = &layout.lines[0];
+                let rows = line.wrapped_lines.iter();
+                let fit = rows.clone().enumerate().all(|(ix, row)| {
+                    let x = line.row_x(ix, width);
+                    x >= px(0.) && x + row.width <= layout.text_width + px(1.)
+                });
+                (rows.map(|row| row.text.to_string()).collect(), fit)
+            })
+        }
+
+        fn set_placeholder<M: InputModeKind>(
+            input: &Entity<InputBaseState<M>>,
+            placeholder: &'static str,
+            cx: &mut VisualTestContext,
+        ) {
+            cx.update(|window, cx| {
+                input.update(cx, |state, cx| {
+                    state.set_placeholder(placeholder, window, cx);
+                });
+            });
+        }
+
+        cx.update(crate::init);
+        let view = InputView::build(cx, |state| state);
+        let mut window = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = &view.input;
+        for (placeholder, direction) in [
+            ("Search by name or number", Ltr),
+            ("ابحث عن اسم أو رقم هاتف", Ltr),
+            ("ابحث عن اسم أو رقم هاتف", Rtl),
+        ] {
+            window.update(|_, cx| direction.set_global(cx));
+            set_placeholder(input, placeholder, &mut window);
+            for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+                input.update(&mut window, |state, cx| state.set_text_align(align, cx));
+
+                let (rows, fit) = drawn(input, px(100.), &mut window);
+                let start = rows[0].strip_suffix('…').expect("an ellipsis");
+                assert!(!start.is_empty() && placeholder.starts_with(start));
+                assert!(fit, "{placeholder} {direction:?} {align:?}: {rows:?}");
+
+                // Without any room, and with room again.
+                assert_eq!(drawn(input, px(0.), &mut window).0, ["…"]);
+                let whole = (vec![placeholder.to_string()], true);
+                assert_eq!(drawn(input, px(600.), &mut window), whole);
+            }
+        }
+        input.read_with(&window, |state, _| {
+            assert_eq!(
+                state.presentation().placeholder().as_ref(),
+                "ابحث عن اسم أو رقم هاتف"
+            );
+        });
+
+        // The pattern of a mask stays whole.
+        window.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_mask_pattern("(999) 999-9999", window, cx);
+            });
+        });
+        assert_eq!(drawn(input, px(50.), &mut window).0, ["(___) ___-____"]);
+
+        let typed = "Typed text wider than the field";
+        window.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_mask_pattern(MaskPattern::None, window, cx);
+                state.set_value(typed, window, cx);
+            });
+        });
+        assert_eq!(drawn(input, px(100.), &mut window).0, [typed]);
+
+        // IME preedit in an empty field is never shortened either, and cancelling
+        // it brings back the shortened placeholder.
+        let preedit = "Composed text wider than the field";
+        window.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+                state.set_placeholder("Search by name or number", window, cx);
+                state.replace_and_mark_text_in_range(None, preedit, None, window, cx);
+            });
+        });
+        assert_eq!(drawn(input, px(100.), &mut window).0, [preedit]);
+        window.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "", None, window, cx);
+            });
+        });
+        assert!(drawn(input, px(100.), &mut window).0[0].ends_with('…'));
+
+        // Each line of a text area's placeholder has the width to itself.
+        let view = multi_line(cx);
+        let mut window = VisualTestContext::from_window(view.window_handle.into(), cx);
+        set_placeholder(&view.input, "Notes\n\nWrite them down here", &mut window);
+        let (rows, fit) = drawn(&view.input, px(100.), &mut window);
+        assert_eq!(rows[..2], ["Notes", ""]);
+        assert!(rows[2].starts_with("Write") && rows[2].ends_with('…'));
+        assert!(rows.len() == 3 && fit);
+        assert_eq!(
+            drawn(&view.input, px(600.), &mut window).0,
+            ["Notes", "", "Write them down here"]
+        );
+
+        // A text area keeps its placeholder's direction even if shortening drops
+        // the first strong letter.
+        let rtl_after_digits = "12345678901234567890 ابحث عن اسم";
+        set_placeholder(&view.input, rtl_after_digits, &mut window);
+        let (rows, fit) = drawn(&view.input, px(100.), &mut window);
+        assert!(rows[0].starts_with("1234") && rows[0].ends_with('…') && fit);
+        view.input.read_with(&window, |state, _| {
+            assert_eq!(
+                state.last_layout.as_ref().unwrap().lines[0].align,
+                TextAlign::Right
             );
         });
     }
