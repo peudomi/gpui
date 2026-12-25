@@ -95,6 +95,7 @@ actions!(
         DeleteToEndOfLine,
         DeleteToPreviousWordStart,
         DeleteToNextWordEnd,
+        DeleteLine,
         Indent,
         Outdent,
         IndentInline,
@@ -108,8 +109,14 @@ actions!(
         MoveEnd,
         MovePageUp,
         MovePageDown,
+        MoveLineUp,
+        MoveLineDown,
+        CopyLineUp,
+        CopyLineDown,
         AddCursorAbove,
         AddCursorBelow,
+        SelectNextOccurrence,
+        SelectAllOccurrences,
         SelectAll,
         SelectToStartOfLine,
         SelectToEndOfLine,
@@ -1290,10 +1297,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             LayoutMode::CodeEditor {
                 language,
                 highlighter,
+                bracket_matches,
                 ..
             } => {
                 language.set_name(new_language.into());
                 *highlighter.borrow_mut() = None;
+                **bracket_matches = Default::default();
             }
             _ => {}
         }
@@ -1404,6 +1413,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if self.mode.is_folding() {
             self.display_map.set_fold_candidates(candidates);
         }
+        self.refresh_bracket_matches(cx);
         cx.notify();
     }
 
@@ -4026,6 +4036,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let token_delta = self.edit_tokens(range, new_text.len());
         let range =
             text.clip_offset(range.start, Bias::Left)..text.clip_offset(range.end, Bias::Right);
+        self.mode.adjust_bracket_matches(&range, new_text.len());
         if self.undo_manager.has_suspended_steps()
             && (token_delta.is_some() || text.slice(range.clone()) != new_text)
         {
@@ -4274,6 +4285,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             let old_text = self.text.clone();
             self.text.replace(range.clone(), new_text);
             self.document_revision = self.document_revision.wrapping_add(1);
+            self.mode.adjust_bracket_matches(&range, new_text.len());
             if token_aware {
                 self.replay_tokens(
                     &raw_range,
@@ -4619,7 +4631,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     ///
     /// The range is clipped to the text and expanded to character
     /// boundaries, like [`Self::set_selected_range`]. A range already
-    /// covered by a selection adds nothing. Overlapping selections are merged.
+    /// covered by a selection adds nothing. Overlapping selections are merged,
+    /// while two that only touch stay apart.
     /// On a single-line input there is no second cursor to add, so the call
     /// replaces the selection instead.
     /// The view scrolls to the new selection.
@@ -5655,6 +5668,43 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.emit_change(cx);
         }
         cx.notify();
+    }
+
+    /// Replace each of the ascending `ranges` with `new_text` as one undo step.
+    ///
+    /// The text between them is not part of the edit, so the folds there stay
+    /// closed. The cursor stays where it is in the text, after the replacement if
+    /// it was inside of one.
+    pub(crate) fn replace_ranges_in_place(
+        &mut self,
+        ranges: &[Range<usize>],
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_text = self.normalize_input(new_text).into_owned();
+        self.selections.remove_all_but_active();
+        let selection_before = *self.active_selection();
+        let mut cursor = self.cursor();
+        for range in ranges.iter().rev() {
+            if range.start < cursor {
+                cursor = cursor.max(range.end) - range.len() + new_text.len();
+            }
+        }
+        let edits: Vec<_> = ranges
+            .iter()
+            .map(|range| (range.clone(), new_text.clone()))
+            .collect();
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.replace_text_in_ranges(&edits, window, cx);
+
+        self.selections.remove_all_but_active();
+        self.set_cursor_to(cursor);
+        self.update_preferred_column();
+        self.undo_manager.record_selections(
+            vec![selection_before],
+            self.selections.iter().copied().collect(),
+        );
     }
 
     /// Open an undo step for an edit that reaches one cursor, when a snippet has
@@ -6744,13 +6794,53 @@ impl<M: InputModeKind> InputBaseState<M> {
         // `Self` is concrete enough to name its own entity type.
         M::register_actions(element, &entity, window)
             .test_support()
-            .track_focus(&self.focus_handle)
+            .track_focus(&self.focus_handle.clone().tab_stop(!self.disabled))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn test_tab_skips_a_disabled_input(cx: &mut TestAppContext) {
+        struct Fields([Entity<crate::input::InputState>; 3]);
+
+        impl Render for Fields {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(self.0.clone())
+            }
+        }
+
+        cx.update(crate::init);
+        let (fields, cx) = cx.add_window_view(|window, cx| {
+            Fields([(); 3].map(|_| cx.new(|cx| crate::input::InputState::new(window, cx))))
+        });
+        let [first, middle, last] = cx.update(|_, cx| fields.read(cx).0.clone());
+        let next_to_first = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                first.update(cx, |state, cx| state.focus(window, cx));
+                window.focus_next(cx);
+                [&middle, &last].map(|state| state.read(cx).focus_handle.is_focused(window))
+            })
+        };
+        assert_eq!(next_to_first(cx), [true, false]);
+
+        middle.update(cx, |state, cx| state.set_readonly(true, cx));
+        assert_eq!(
+            next_to_first(cx),
+            [true, false],
+            "read-only text can be copied"
+        );
+
+        middle.update(cx, |state, cx| state.set_disabled(true, cx));
+        assert_eq!(next_to_first(cx), [false, true]);
+
+        middle.update(cx, |state, cx| state.set_disabled(false, cx));
+        assert_eq!(next_to_first(cx), [true, false]);
+    }
 
     #[gpui::test]
     fn test_set_value_waits_for_the_first_layout(cx: &mut TestAppContext) {
@@ -9509,6 +9599,86 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[gpui::test]
+    fn test_replace_all_edits_only_the_matches(cx: &mut TestAppContext) {
+        use crate::input::FoldRange;
+
+        let input_view = InputView::<EditorMode>::new(cx);
+        let input = input_view.input;
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let text = "foo\nb {\n  c\n}\nfoo foo\nlast";
+                state.set_value(text, window, cx);
+                state.apply_highlighter_fold_candidates(vec![FoldRange::new(1, 3)], cx);
+                assert!(state.set_folded(1, true, cx));
+                let last = text.find("last").unwrap();
+                state.set_selected_range(last..last, cx);
+
+                state.set_search_query("foo", true, cx);
+                assert_eq!(state.replace_all_search_matches("quux", window, cx), 3);
+
+                let replaced = "quux\nb {\n  c\n}\nquux quux\nlast";
+                assert_eq!(state.text().to_string(), replaced);
+                let folded = |state: &InputBaseState<EditorMode>| {
+                    let folds = state.display_map.folded_ranges().iter();
+                    folds.map(|fold| fold.start_line).collect::<Vec<_>>()
+                };
+                assert_eq!(folded(state), [1]);
+                let last = replaced.find("last").unwrap();
+                assert_eq!(state.selected_range(), last..last);
+
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.text().to_string(), text);
+                assert_eq!(folded(state), [1]);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.text().to_string(), replaced);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn dense_replace_all_keeps_the_fold_between_matches_through_undo(cx: &mut TestAppContext) {
+        use crate::input::FoldRange;
+
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let side = "x 命中\r\n".repeat(40);
+        let text = format!("before\r\n{side}b {{\r\n  c\r\n}}\r\n{side}after");
+        let expected = text.replace("命中", "a\r\nb");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.set_value(text.as_str(), window, cx);
+                state.apply_highlighter_fold_candidates(vec![FoldRange::new(41, 43)], cx);
+                assert!(state.set_folded(41, true, cx));
+                let at = text.find("after").unwrap();
+                state.set_selected_range(at..at, cx);
+            });
+            window.draw(cx).clear(cx);
+            view.input.update(cx, |state, cx| {
+                let check = |state: &InputBaseState<EditorMode>, value: &str, row: usize| {
+                    assert_eq!(state.text().to_string(), value);
+                    assert_eq!(state.display_map.wrap_row_count(), state.text().lines_len());
+                    assert_eq!(
+                        state.display_map.folded_ranges(),
+                        &[FoldRange::new(row, row + 2)]
+                    );
+                    let at = value.find("after").unwrap();
+                    assert_eq!(state.selected_range(), at..at);
+                };
+                state.set_search_query("命中", false, cx);
+                assert_eq!(state.replace_all_search_matches("a\r\nb", window, cx), 80);
+                assert_eq!(state.last_input_edits.len(), 80);
+                check(state, &expected, 81);
+                state.undo(&Undo, window, cx);
+                check(state, &text, 41);
+                state.redo(&Redo, window, cx);
+                check(state, &expected, 81);
+            });
+        });
     }
 
     #[gpui::test]
@@ -13534,6 +13704,33 @@ mod tests {
 
     /// fold_all, fold_at_level and unfold_all change only the folded set; the
     /// candidates stay. A level counts the candidates that contain a range.
+    /// The next edit clamps the rows to the limits, which panics when the
+    /// maximum is below the minimum.
+    #[gpui::test]
+    fn test_auto_grow_accepts_a_maximum_below_the_minimum(cx: &mut TestAppContext) {
+        fn rows_after_typing(view: &InputView<TextareaMode>, cx: &mut TestAppContext) -> usize {
+            view.window_handle
+                .update(cx, |_, window, cx| {
+                    view.input.update(cx, |state, cx| {
+                        state.replace_text_in_range(None, "a", window, cx);
+                        state.mode.rows()
+                    })
+                })
+                .unwrap()
+        }
+
+        let view = InputView::build_textarea(cx, |state| state.auto_grow(3, 2));
+        assert_eq!(rows_after_typing(&view, cx), 3);
+
+        view.input
+            .update(cx, |state, cx| state.set_auto_grow(3, 6, cx));
+        view.input.update(cx, |state, cx| state.set_rows(2, cx));
+        assert_eq!(rows_after_typing(&view, cx), 2);
+
+        let view = InputView::build_textarea(cx, |state| state.auto_grow(3, 6).rows(2));
+        assert_eq!(rows_after_typing(&view, cx), 2);
+    }
+
     #[gpui::test]
     fn test_fold_all_and_fold_at_level(cx: &mut TestAppContext) {
         use crate::input::FoldRange;
@@ -15070,7 +15267,7 @@ mod tests {
             view.input.update(cx, |state, cx| {
                 // Cover partial overlaps, a containing range, and a bridge
                 // between two previously disjoint selections.
-                for additions in [vec![2..5], vec![0..5], vec![4..5, 2..4]] {
+                for additions in [vec![2..5], vec![0..5], vec![3..5, 2..4]] {
                     state.set_value("abcdef", window, cx);
                     state.set_selected_range(0..3, cx);
                     let active_id = state.active_selection().id;
@@ -15791,6 +15988,388 @@ mod tests {
             });
         });
         assert_cursors(&mut cx, &view.input, "«|»");
+    }
+
+    /// The brackets outlined once the text and the carets rest.
+    fn bracket_matches(
+        input: &Entity<InputBaseState<EditorMode>>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<Range<usize>> {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(crate::input::bracket_match::SEARCH_DELAY);
+        cx.run_until_parked();
+        input.read_with(cx, |state, _| state.bracket_matches().to_vec())
+    }
+
+    #[gpui::test]
+    fn test_bracket_matches_follow_the_text_the_carets_and_the_language(cx: &mut TestAppContext) {
+        use crate::input::{
+            BracketPair, SyntaxContext, SyntaxContextProvider, set_language_config,
+        };
+        /// Counts the queries, and takes what is in double quotes for a string.
+        struct Quotes(Rc<Cell<usize>>);
+        impl SyntaxContextProvider for Quotes {
+            fn context_at(&self, text: &ropey::Rope, offset: usize) -> SyntaxContext {
+                self.0.set(self.0.get() + 1);
+                match text.slice(..offset).chars().filter(|c| *c == '"').count() % 2 {
+                    0 => SyntaxContext::Code,
+                    _ => SyntaxContext::String,
+                }
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let queries = Rc::new(Cell::new(0));
+        input.update_in(&mut cx, |state, window, cx| {
+            set_test_syntax_provider(Rc::new(Quotes(queries.clone())), cx);
+            let pairs = [BracketPair::new("begin", "end")];
+            set_language_config("words", LanguageConfig::default().brackets(pairs), cx);
+            set_language_config("prose", LanguageConfig::default().brackets([]), cx);
+            window.activate_window();
+            state.focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        setup_cursors(&mut cx, input, "|(\")\") begin [b|] end");
+        let expected = [0..1, 4..5, 12..13, 14..15];
+        assert_eq!(bracket_matches(input, &mut cx), expected);
+        assert_eq!(bracket_matches(input, &mut cx), expected);
+        assert_eq!(queries.get(), 5, "each bracket once, and not again");
+
+        // The caret stays at the same offset through the edit and its undo.
+        setup_cursors(&mut cx, input, "a(b)|");
+        assert_eq!(bracket_matches(input, &mut cx), [1..2, 3..4]);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.replace_ranges([(0..4, "(é)")], window, cx);
+        });
+        assert_cursors(&mut cx, input, "(é)|");
+        assert_eq!(bracket_matches(input, &mut cx), [0..1, 3..4], "an edit");
+        input.update_in(&mut cx, |state, window, cx| state.undo(&Undo, window, cx));
+        assert_cursors(&mut cx, input, "a(b)|");
+        assert_eq!(bracket_matches(input, &mut cx), [1..2, 3..4], "undo");
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value("[ab]", window, cx);
+            state.set_selected_range(4..4, cx);
+        });
+        assert_eq!(bracket_matches(input, &mut cx), [0..1, 3..4], "set_value");
+
+        setup_cursors(&mut cx, input, "(a) |begin end");
+        assert!(bracket_matches(input, &mut cx).is_empty());
+        input.update_in(&mut cx, |state, _, cx| state.set_highlighter("words", cx));
+        assert_eq!(bracket_matches(input, &mut cx), [4..9, 10..13], "language");
+
+        input.update_in(&mut cx, |state, _, cx| state.set_selected_range(4..9, cx));
+        assert!(bracket_matches(input, &mut cx).is_empty(), "a selection");
+        setup_cursors(&mut cx, input, "|begin end");
+        input.update_in(&mut cx, |state, _, cx| state.set_disabled(true, cx));
+        assert!(bracket_matches(input, &mut cx).is_empty(), "disabled");
+        input.update_in(&mut cx, |state, _, cx| state.set_disabled(false, cx));
+        assert_eq!(bracket_matches(input, &mut cx), [0..5, 6..9]);
+        cx.update(|window, cx| window.blur(cx));
+        assert!(bracket_matches(input, &mut cx).is_empty(), "without focus");
+        input.update_in(&mut cx, |state, window, cx| state.focus(window, cx));
+        assert_eq!(bracket_matches(input, &mut cx), [0..5, 6..9]);
+        cx.deactivate_window();
+        assert!(
+            bracket_matches(input, &mut cx).is_empty(),
+            "an inactive window"
+        );
+
+        cx.update(|window, _| window.activate_window());
+        assert_eq!(bracket_matches(input, &mut cx), [0..5, 6..9]);
+        input.update_in(&mut cx, |state, _, cx| state.set_highlighter("prose", cx));
+        assert!(bracket_matches(input, &mut cx).is_empty(), "no brackets");
+    }
+
+    #[gpui::test]
+    fn test_bracket_matches_wait_until_the_text_and_the_carets_rest(cx: &mut TestAppContext) {
+        use crate::input::{SyntaxContext, SyntaxContextProvider, bracket_match::SEARCH_DELAY};
+        struct Counter(Rc<Cell<usize>>);
+        impl SyntaxContextProvider for Counter {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.set(self.0.get() + 1);
+                SyntaxContext::Code
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let queries = Rc::new(Cell::new(0));
+        input.update_in(&mut cx, |state, window, cx| {
+            set_test_syntax_provider(Rc::new(Counter(queries.clone())), cx);
+            window.activate_window();
+            state.focus(window, cx);
+        });
+        setup_cursors(&mut cx, input, "f(|) [b]");
+        assert_eq!(bracket_matches(input, &mut cx), [1..2, 2..3]);
+
+        let shown = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            input.read_with(cx, |state, _| state.bracket_matches().to_vec())
+        };
+        // Until the search, the outlines move with the text.
+        queries.set(0);
+        for close in 3..=5 {
+            input.update_in(&mut cx, |state, window, cx| {
+                state.replace_text_in_range(None, "a", window, cx);
+            });
+            assert_eq!(shown(&mut cx), [1..2, close..close + 1]);
+            cx.executor().advance_clock(SEARCH_DELAY / 2);
+            assert_eq!(shown(&mut cx), [1..2, close..close + 1]);
+        }
+        input.update_in(&mut cx, |state, window, cx| state.undo(&Undo, window, cx));
+        assert_eq!(shown(&mut cx), [1..2, 2..3], "undo");
+        input.update_in(&mut cx, |state, window, cx| state.redo(&Redo, window, cx));
+        assert_eq!(shown(&mut cx), [1..2, 5..6], "redo");
+        assert_eq!(queries.get(), 0, "typing pays for a search");
+        assert_eq!(bracket_matches(input, &mut cx), [1..2, 5..6]);
+
+        // An edited bracket loses its outline, and so does all of a new text.
+        input.update_in(&mut cx, |state, window, cx| {
+            state.replace_ranges([(0..2, "g")], window, cx);
+        });
+        assert_eq!(shown(&mut cx), [4..5]);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value("f(aaa) [b]", window, cx);
+            state.set_selected_range(5..5, cx);
+        });
+        assert!(shown(&mut cx).is_empty(), "a new text");
+        assert_eq!(bracket_matches(input, &mut cx), [1..2, 5..6]);
+
+        // A caret on its way to another bracket does not make the outlines blink.
+        for offset in [6, 7] {
+            input.update_in(&mut cx, |state, _, cx| {
+                state.set_selected_range(offset..offset, cx);
+            });
+            assert_eq!(shown(&mut cx), [1..2, 5..6]);
+            cx.executor().advance_clock(SEARCH_DELAY / 2);
+        }
+        assert_eq!(bracket_matches(input, &mut cx), [7..8, 9..10]);
+        input.update_in(&mut cx, |state, _, cx| state.set_selected_range(6..9, cx));
+        assert!(shown(&mut cx).is_empty(), "a selection");
+    }
+
+    #[gpui::test]
+    fn test_bracket_matches_can_be_turned_off(cx: &mut TestAppContext) {
+        use crate::input::{SyntaxContext, SyntaxContextProvider};
+        struct Counter(Rc<Cell<usize>>);
+        impl SyntaxContextProvider for Counter {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.set(self.0.get() + 1);
+                SyntaxContext::Code
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let queries = Rc::new(Cell::new(0));
+        input.update_in(&mut cx, |state, window, cx| {
+            let off = cx.new(|cx| EditorState::new(window, cx).match_brackets(false));
+            assert!(matches!(
+                off.read(cx).mode,
+                LayoutMode::CodeEditor {
+                    match_brackets: false,
+                    ..
+                }
+            ));
+            set_test_syntax_provider(Rc::new(Counter(queries.clone())), cx);
+            window.activate_window();
+            state.focus(window, cx);
+        });
+        setup_cursors(&mut cx, input, "f(|)");
+        assert_eq!(bracket_matches(input, &mut cx), [1..2, 2..3], "the default");
+
+        // Off, the outlines go at once, and nothing searches or waits to: not after a
+        // new tree of the highlighter, an edit, nor a caret move.
+        let is_waiting = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            input.read_with(cx, |state, _| {
+                matches!(&state.mode, LayoutMode::CodeEditor { bracket_matches, .. }
+                    if bracket_matches.search.is_some())
+            })
+        };
+        queries.set(0);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            assert!(state.bracket_matches().is_empty());
+            state.apply_highlighter_fold_candidates(Vec::new(), cx);
+        });
+        assert!(!is_waiting(&mut cx));
+        input.update_in(&mut cx, |state, window, cx| {
+            state.replace_text_in_range(None, "a", window, cx);
+        });
+        assert!(!is_waiting(&mut cx));
+        input.update_in(&mut cx, |state, _, cx| state.set_selected_range(1..1, cx));
+        assert!(!is_waiting(&mut cx));
+        assert!(bracket_matches(input, &mut cx).is_empty());
+        assert_eq!(queries.get(), 0);
+
+        // On again, it searches without an edit, also when it is off for a moment.
+        for _ in 0..2 {
+            queries.set(0);
+            input.update_in(&mut cx, |state, window, cx| {
+                state.set_match_brackets(false, window, cx);
+                state.set_match_brackets(true, window, cx);
+            });
+            assert!(is_waiting(&mut cx));
+            assert_eq!(bracket_matches(input, &mut cx), [1..2, 3..4]);
+            assert_ne!(queries.get(), 0);
+        }
+
+        // Turning it off drops a search that was on its way.
+        input.update_in(&mut cx, |state, _, cx| state.set_selected_range(0..0, cx));
+        assert!(is_waiting(&mut cx));
+        queries.set(0);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+        });
+        assert!(bracket_matches(input, &mut cx).is_empty());
+        assert_eq!(queries.get(), 0);
+    }
+
+    #[gpui::test]
+    fn test_bracket_matches_are_none_when_the_search_is_late(cx: &mut TestAppContext) {
+        use crate::input::{SyntaxContext, SyntaxContextProvider};
+        /// Takes some milliseconds for each query.
+        struct Slow(gpui::BackgroundExecutor, Rc<Cell<u64>>);
+        impl SyntaxContextProvider for Slow {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.advance_clock(Duration::from_millis(self.1.get()));
+                SyntaxContext::Code
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let slow = Slow(cx.executor(), Rc::new(Cell::new(1)));
+        let query_time = slow.1.clone();
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        input.update_in(&mut cx, |state, window, cx| {
+            set_test_syntax_provider(Rc::new(slow), cx);
+            window.activate_window();
+            state.focus(window, cx);
+        });
+        setup_cursors(&mut cx, input, "|([])");
+        assert_eq!(bracket_matches(input, &mut cx), [0..1, 3..4]);
+        // The first caret has its pair by then, but not the second.
+        let nested = format!("{}{}", "(".repeat(9), ")".repeat(9));
+        setup_cursors(&mut cx, input, &format!("|() |{nested}"));
+        assert!(bracket_matches(input, &mut cx).is_empty());
+        // The last query is the one that takes too long.
+        query_time.set(2);
+        setup_cursors(&mut cx, input, "|()");
+        assert!(bracket_matches(input, &mut cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn test_bracket_matches_ask_the_highlighter_before_the_provider(cx: &mut TestAppContext) {
+        use crate::input::{
+            HighlightStyleResolver, InputEdit, InputHighlighter, SyntaxContext,
+            SyntaxContextProvider,
+        };
+        use std::cell::RefCell;
+        /// Tells what is code from a tree that arrives after the text.
+        struct Late(Rc<RefCell<Option<Vec<(Range<usize>, SyntaxContext)>>>>);
+        impl InputHighlighter for Late {
+            fn language(&self) -> SharedString {
+                "late".into()
+            }
+
+            fn update(
+                &mut self,
+                _: Option<InputEdit>,
+                _: &Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut Context<EditorState>,
+            ) {
+            }
+
+            fn styles(
+                &self,
+                _: &Range<usize>,
+                _: &dyn HighlightStyleResolver,
+            ) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
+                Vec::new()
+            }
+
+            fn fold_ranges(&self, _: &Rope) -> Vec<crate::input::FoldRange> {
+                Vec::new()
+            }
+
+            fn syntax_contexts(
+                &self,
+                _: &Range<usize>,
+            ) -> Option<Vec<(Range<usize>, SyntaxContext)>> {
+                self.0.borrow().clone()
+            }
+        }
+        /// Takes everything for code, and counts the queries.
+        struct Code(Rc<Cell<usize>>);
+        impl SyntaxContextProvider for Code {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.set(self.0.get() + 1);
+                SyntaxContext::Code
+            }
+        }
+        let install = |state: &mut EditorState, tree: &Rc<RefCell<_>>, cx: &mut Context<_>| {
+            let tree = tree.clone();
+            state.set_highlighter_factory(
+                Rc::new(move |_| Some(Box::new(Late(tree.clone())) as Box<dyn InputHighlighter>)),
+                cx,
+            );
+        };
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let tree = Rc::new(RefCell::new(None));
+        let queries = Rc::new(Cell::new(0));
+        input.update_in(&mut cx, |state, window, cx| {
+            set_test_syntax_provider(Rc::new(Code(queries.clone())), cx);
+            install(state, &tree, cx);
+            window.activate_window();
+            state.focus(window, cx);
+        });
+        setup_cursors(&mut cx, input, "|()))");
+        assert_eq!(bracket_matches(input, &mut cx), [0..1, 1..2]);
+        assert_eq!(queries.take(), 2, "the highlighter has no answer yet");
+        *tree.borrow_mut() = Some(vec![(1..2, SyntaxContext::String)]);
+        assert_eq!(bracket_matches(input, &mut cx), [0..1, 1..2]);
+        input.update_in(&mut cx, |state, _, cx| {
+            state.apply_highlighter_fold_candidates(Vec::new(), cx);
+            assert_eq!(state.bracket_matches(), [0..1, 2..3], "a new tree");
+            let only_code = Rc::new(RefCell::new(Some(Vec::new())));
+            install(state, &only_code, cx);
+        });
+        assert_eq!(
+            bracket_matches(input, &mut cx),
+            [0..1, 1..2],
+            "a new highlighter"
+        );
+        assert_eq!(queries.get(), 0, "the highlighter answered");
+    }
+
+    #[gpui::test]
+    fn test_bracket_matches_are_at_the_caret_of_a_composition(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        // The composition selects its start, and its caret is drawn at its end.
+        input.update_in(&mut cx, |state, window, cx| {
+            window.activate_window();
+            state.focus(window, cx);
+            state.replace_and_mark_text_in_range(None, "x()", Some(0..0), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(bracket_matches(input, &mut cx), [1..2, 2..3]);
+        input.update_in(&mut cx, |state, window, cx| state.unmark_text(window, cx));
+        assert!(bracket_matches(input, &mut cx).is_empty());
     }
 
     #[gpui::test]
@@ -17199,20 +17778,19 @@ mod tests {
         });
     }
 
-    /// The caret of an empty field stands where the field starts, whichever way
-    /// its placeholder reads, and so do the IME bounds.
+    /// The caret of an empty field stands at the edge, or in the middle, that its
+    /// text is aligned to, whatever the placeholder says, and so do the IME bounds.
     #[gpui::test]
-    fn test_empty_caret_ignores_placeholder_direction(cx: &mut TestAppContext) {
+    fn test_empty_caret_ignores_the_placeholder(cx: &mut TestAppContext) {
         use crate::LayoutDirection::{Ltr, Rtl};
 
-        /// How far the caret is from the left of the field and of its placeholder,
-        /// and where the placeholder's own first caret is.
+        /// How far the caret is from the left of the text, and how wide the field is.
         fn caret<M: InputModeKind>(
             input: &Entity<InputBaseState<M>>,
             placeholder: &str,
             direction: crate::LayoutDirection,
             cx: &mut VisualTestContext,
-        ) -> (Pixels, Pixels, Pixels) {
+        ) -> (Pixels, Pixels) {
             cx.update(|window, cx| {
                 direction.set_global(cx);
                 input.update(cx, |state, cx| {
@@ -17228,20 +17806,22 @@ mod tests {
                 input.update(cx, |state, cx| {
                     assert_eq!(state.selected_range(), 0..0);
                     let layout = state.last_layout.as_ref().unwrap();
-                    let line = &layout.lines[0];
-                    let row_x = line.row_x(0, layout.content_width);
-                    let own = line.wrapped_lines[0].x_for_index(0);
-                    let origin_x = layout.text_origin_x;
-                    let drawn = layout.cursor_bounds.unwrap().left();
+                    let (origin_x, width) = (layout.text_origin_x, layout.content_width);
+                    let drawn = layout.cursor_bounds.unwrap();
                     let bounds = state.last_bounds.unwrap();
                     let ime = state.bounds_for_range(0..0, bounds, window, cx).unwrap();
                     let range = state.range_to_bounds(&(0..0)).unwrap();
                     assert_eq!(range.left(), ime.left());
-                    // A caret at the far right is drawn inside the field.
-                    assert!((drawn - ime.left()).abs() <= CURSOR_WIDTH, "{placeholder}");
+                    // A caret at the right edge of a field is drawn inside it.
+                    let inside = state.input_bounds.right() - CURSOR_WIDTH;
+                    let expected = if state.is_single_line() {
+                        ime.left().min(inside)
+                    } else {
+                        ime.left()
+                    };
+                    assert_eq!(drawn.left(), expected, "{placeholder}");
                     assert_eq!(state.scroll_offset().x, px(0.));
-                    let x = ime.left() - bounds.left() - origin_x;
-                    (x, x - row_x, own)
+                    (ime.left() - bounds.left() - origin_x, width)
                 })
             })
         }
@@ -17250,32 +17830,27 @@ mod tests {
         let long = "بحث ".repeat(400);
         let view = InputView::build(cx, |state| state);
         let mut window = VisualTestContext::from_window(view.window_handle.into(), cx);
-        for placeholder in ["Search", "بحث", "חיפוש", "بحث Search", "Search بحث", &long]
-        {
+        for placeholder in ["", "Search", "بحث", "بحث Search", "Search بحث", &long] {
             for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
                 view.input
                     .update(&mut window, |state, cx| state.set_text_align(align, cx));
-                let (x, in_row, _) = caret(&view.input, placeholder, Ltr, &mut window);
-                assert!(in_row.abs() < px(1.), "{placeholder} {align:?}: {in_row:?}");
-                if align == TextAlign::Left {
-                    assert_eq!(x, px(0.), "{placeholder}");
+                for direction in [Ltr, Rtl] {
+                    let (x, width) = caret(&view.input, placeholder, direction, &mut window);
+                    let expected = match align {
+                        TextAlign::Left => px(0.),
+                        TextAlign::Center => width / 2.,
+                        TextAlign::Right => width,
+                    };
+                    assert_eq!(x, expected, "{placeholder} {align:?} {direction:?}");
                 }
             }
-        }
-        // A right-to-left field starts at the right.
-        for placeholder in ["بحث", "חיפוש"] {
-            let (_, in_row, own) = caret(&view.input, placeholder, Rtl, &mut window);
-            assert!(
-                own > px(1.) && (in_row - own).abs() < px(1.),
-                "{placeholder}"
-            );
         }
 
         // Code reads left to right in any layout.
         let view = InputView::build_editor(cx, |state| state);
         let mut window = VisualTestContext::from_window(view.window_handle.into(), cx);
         for direction in [Ltr, Rtl] {
-            let (x, ..) = caret(&view.input, "بحث\nSearch", direction, &mut window);
+            let (x, _) = caret(&view.input, "بحث\nSearch", direction, &mut window);
             assert_eq!(x, px(0.), "{direction:?}");
         }
 
@@ -17283,13 +17858,10 @@ mod tests {
         let view = multi_line(cx);
         let mut window = VisualTestContext::from_window(view.window_handle.into(), cx);
         for direction in [Ltr, Rtl] {
-            let (x, ..) = caret(&view.input, "Search\nبحث", direction, &mut window);
+            let (x, _) = caret(&view.input, "Search\nبحث", direction, &mut window);
             assert_eq!(x, px(0.), "{direction:?}");
-            let (_, in_row, own) = caret(&view.input, "بحث\nSearch", direction, &mut window);
-            assert!(
-                own > px(1.) && (in_row - own).abs() < px(1.),
-                "{direction:?}"
-            );
+            let (x, width) = caret(&view.input, "بحث\nSearch", direction, &mut window);
+            assert_eq!(x, width, "{direction:?}");
         }
     }
 
@@ -17336,6 +17908,13 @@ mod tests {
         let view = InputView::build(cx, |state| state);
         let mut window = VisualTestContext::from_window(view.window_handle.into(), cx);
         let input = &view.input;
+
+        // Shortening drops punctuation, so a pattern made of it is cut instead.
+        for pattern in ["(___) ___-____", "-- / -- / ----", "********"] {
+            set_placeholder(input, pattern, &mut window);
+            assert_eq!(drawn(input, px(50.), &mut window).0, [pattern]);
+        }
+
         for (placeholder, direction) in [
             ("Search by name or number", Ltr),
             ("ابحث عن اسم أو رقم هاتف", Ltr),
@@ -17351,9 +17930,9 @@ mod tests {
                 assert!(!start.is_empty() && placeholder.starts_with(start));
                 assert!(fit, "{placeholder} {direction:?} {align:?}: {rows:?}");
 
-                // Without any room, and with room again.
-                assert_eq!(drawn(input, px(0.), &mut window).0, ["…"]);
+                // Without room for a letter it is cut, and with room it is whole.
                 let whole = (vec![placeholder.to_string()], true);
+                assert_eq!(drawn(input, px(0.), &mut window).0, whole.0);
                 assert_eq!(drawn(input, px(600.), &mut window), whole);
             }
         }
@@ -17367,10 +17946,10 @@ mod tests {
         // The pattern of a mask stays whole.
         window.update(|window, cx| {
             input.update(cx, |state, cx| {
-                state.set_mask_pattern("(999) 999-9999", window, cx);
+                state.set_mask_pattern("+1 (999) 999-9999", window, cx);
             });
         });
-        assert_eq!(drawn(input, px(50.), &mut window).0, ["(___) ___-____"]);
+        assert_eq!(drawn(input, px(50.), &mut window).0, ["+1 (___) ___-____"]);
 
         let typed = "Typed text wider than the field";
         window.update(|window, cx| {
@@ -18239,7 +18818,7 @@ impl InputBaseState<crate::input::TextareaMode> {
     }
 
     pub fn set_auto_grow(&mut self, min_rows: usize, max_rows: usize, cx: &mut Context<Self>) {
-        self.mode = LayoutMode::auto_grow(min_rows, max_rows.max(min_rows));
+        self.mode = LayoutMode::auto_grow(min_rows, max_rows);
         self.mode.update_auto_grow(&self.display_map);
         cx.notify();
     }
@@ -18257,11 +18836,12 @@ impl InputBaseState<crate::input::TextareaMode> {
                 *r = rows
             }
             LayoutMode::AutoGrow {
+                min_rows: min_r,
                 max_rows: max_r,
                 rows: r,
-                ..
             } => {
                 *r = rows;
+                *min_r = rows.min(*min_r);
                 *max_r = rows;
             }
         }
@@ -18274,10 +18854,11 @@ impl InputBaseState<crate::input::TextareaMode> {
             | LayoutMode::CodeEditor { rows: value, .. } => *value = rows,
             LayoutMode::AutoGrow {
                 rows: value,
+                min_rows,
                 max_rows,
-                ..
             } => {
                 *value = rows;
+                *min_rows = rows.min(*min_rows);
                 *max_rows = rows;
             }
         }
