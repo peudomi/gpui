@@ -7,7 +7,7 @@ use gpui::{
     InspectorElementId, InteractiveElement, LayoutId, Pixels, SharedString, SharedUri, Visibility,
     Window, px,
 };
-use image::{Frame, RgbaImage};
+use image::RgbaImage;
 use smallvec::SmallVec;
 use std::{
     cell::RefCell,
@@ -15,6 +15,7 @@ use std::{
     fmt,
     rc::{Rc, Weak},
     sync::Arc,
+    time::Duration,
 };
 
 /// Owned facts from the last paint of an observed element.
@@ -39,6 +40,7 @@ pub struct ElementSnapshot {
     label: Option<SharedString>,
     description: Option<SharedString>,
     placeholder: Option<SharedString>,
+    author_id: Option<SharedString>,
 }
 impl fmt::Debug for ElementSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -70,6 +72,7 @@ impl fmt::Debug for ElementSnapshot {
             .field("label", &self.label)
             .field("description", &self.description)
             .field("placeholder", &self.placeholder)
+            .field("author_id", &self.author_id)
             .finish()
     }
 }
@@ -136,6 +139,10 @@ impl ElementSnapshot {
     /// The accessibility label; it can intentionally differ from visible text.
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+    /// The author-provided accessibility identifier, such as AXIdentifier on macOS.
+    pub fn author_id(&self) -> Option<&str> {
+        self.author_id.as_deref()
     }
     /// The accessibility description, read after the label; it does not replace it.
     pub fn description(&self) -> Option<&str> {
@@ -242,6 +249,7 @@ impl Registration {
             label: semantics.label.clone(),
             description: semantics.description.clone(),
             placeholder: semantics.placeholder.clone(),
+            author_id: semantics.author_id.clone(),
         })
     }
 }
@@ -535,6 +543,7 @@ impl<E: Element<PrepaintState = Option<Hitbox>> + InteractiveElement> Element fo
             label: node.label().map(|label| label.to_owned().into()),
             description: node.description().map(|text| text.to_owned().into()),
             placeholder: node.placeholder().map(|text| text.to_owned().into()),
+            author_id: node.author_id().map(|id| id.to_owned().into()),
         };
         let registration =
             window.with_element_state(global_id, |state: Option<Rc<Registration>>, window| {
@@ -780,9 +789,9 @@ pub fn sized_image_source(
     height: u32,
 ) -> impl Fn(&SharedUri) -> ImageSource + Send + Sync + 'static {
     let buffer = RgbaImage::from_pixel(width, height, image::Rgba(TEST_IMAGE_RGBA));
-    let image = Arc::new(gpui::RenderImage::new(SmallVec::from_buf([Frame::new(
-        buffer,
-    )])));
+    let frame = gpui::ImageFrame::from_bgra(width, height, buffer.into_raw(), Duration::ZERO)
+        .expect("the buffer matches its size");
+    let image = Arc::new(gpui::RenderImage::from_frames([frame]));
     move |_| {
         ImageSource::Custom(Arc::new({
             let image = image.clone();

@@ -106,8 +106,9 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   `vendor/gpui-component` branch. It builds against the GPUI crates of this
   repository instead of the ones upstream takes from crates.io. Its changes from upstream: struct
   literals of `ContentMask` fill the new `corner_radii` field, small adaptations
-  to GPUI API differences, and a `DockAreaRenderer::closed_dock_extent` hook that
-  lets a dock renderer decide how much room a closed dock keeps.
+  to GPUI API differences, a `DockAreaRenderer::closed_dock_extent` hook that
+  lets a dock renderer decide how much room a closed dock keeps, and a manifest
+  without upstream's optional `gpui-fast` engine dependencies.
 - On Windows, upstream's file drag-out (`WM_GPUI_START_EXTERNAL_DRAG` and
   `SHDoDragDrop`) is replaced by the fork's own `DoDragDrop` session, which
   also carries `ExternalDragPayload::AppPrivate` and reports session moves.

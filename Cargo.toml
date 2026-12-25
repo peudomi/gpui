@@ -172,12 +172,10 @@ xkbcommon = { version = "0.9", default-features = false }
 gpui_shader = { path = "crates/gpui_shader" }
 naga = "31.0.1"
 wintab = "0.1"
-gpui-fast = { package = "gpui-fast", version = "0.1.22" }
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 ropey = { version = "=2.0.0-beta.1", features = ["metric_chars", "metric_lines_lf", "metric_utf16"] }
 sum-tree = { path = "crates/sum_tree", package = "gpui_sum_tree" }
 tracing = "0.1.41"
-gpui-fast-platform = { package = "gpui-fast-platform", version = "0.1.22", default-features = false, features = ["font-kit", "wayland", "runtime_shaders"] }
 smol = "2"
 
 [workspace.lints.cargo]

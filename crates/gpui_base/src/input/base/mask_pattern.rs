@@ -364,6 +364,22 @@ impl MaskPattern {
                     return (final_str.into(), cursor);
                 }
 
+                // Without a separator nothing is regrouped, but the fraction
+                // limit still applies.
+                if let Some(limit) = *fraction
+                    && let Some(dot) = text.find('.')
+                {
+                    let end = if limit == 0 {
+                        dot
+                    } else {
+                        text[dot + 1..]
+                            .char_indices()
+                            .nth(limit)
+                            .map_or(text.len(), |(ix, _)| dot + 1 + ix)
+                    };
+                    return (text[..end].to_owned().into(), cursor.min(end));
+                }
+
                 (text.to_owned().into(), cursor)
             }
             Self::Pattern { tokens, .. } => {
@@ -430,8 +446,23 @@ impl MaskPattern {
                         result.push(ch);
                     }
 
-                    if result.contains('.') {
-                        result = result.trim_end_matches('0').to_string();
+                    // Drop the fraction's insignificant zeros. A fraction of
+                    // only zeros leaves no digit after the point, and a lone
+                    // point is not part of the value: "1,000.00" is "1000".
+                    // A leading-dot number keeps one digit (".0"), so it still
+                    // reads as a number.
+                    if let Some(dot) = result.find('.') {
+                        let fraction_len = result[dot + 1..].trim_end_matches('0').len();
+                        if fraction_len < result.len() - dot - 1 {
+                            result.truncate(dot + 1 + fraction_len);
+                            if fraction_len == 0 {
+                                if result[..dot].chars().any(|ch| ch.is_ascii_digit()) {
+                                    result.pop();
+                                } else {
+                                    result.push('0');
+                                }
+                            }
+                        }
                     }
                     return result;
                 }
@@ -728,6 +759,52 @@ mod tests {
         };
 
         assert_eq!(mask.mask("1234567.1234567"), "1,234,567");
+    }
+
+    #[test]
+    fn test_number_fraction_digits_without_separator() {
+        let mask = MaskPattern::Number {
+            separator: None,
+            fraction: Some(2),
+        };
+        assert_eq!(mask.mask("1234.5"), "1234.5");
+        assert_eq!(mask.mask("1234.5678"), "1234.56");
+        assert_eq!(mask.mask_with_cursor("1.2345", 6), ("1.23".into(), 4));
+        assert_eq!(mask.mask_with_cursor("1.2345", 1), ("1.23".into(), 1));
+
+        let mask = MaskPattern::Number {
+            separator: None,
+            fraction: Some(0),
+        };
+        assert_eq!(mask.mask("1234.5"), "1234");
+
+        let mask = MaskPattern::Number {
+            separator: None,
+            fraction: None,
+        };
+        assert_eq!(mask.mask("1234.5678"), "1234.5678");
+    }
+
+    #[test]
+    fn test_unmask_number_drops_a_zero_fraction() {
+        let mask = MaskPattern::Number {
+            separator: Some(','),
+            fraction: Some(2),
+        };
+
+        // The fraction's zeros are not part of the value, and neither is the
+        // point they leave behind.
+        assert_eq!(mask.unmask("1,234.00"), "1234");
+        assert_eq!(mask.unmask("0.00"), "0");
+        // Significant fraction digits stay.
+        assert_eq!(mask.unmask("1,234.50"), "1234.5");
+        assert_eq!(mask.unmask("1,234.05"), "1234.05");
+        // A leading-dot number keeps one digit after the point, so it still
+        // reads as a number.
+        assert_eq!(mask.unmask(".00"), ".0");
+        assert_eq!(mask.unmask("-.0"), "-.0");
+        // A point with no fraction at all is left as typed.
+        assert_eq!(mask.unmask("."), ".");
     }
 
     #[test]

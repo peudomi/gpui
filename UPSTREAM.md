@@ -168,14 +168,23 @@ A merge must keep all of them:
    `CLOSED_BOTTOM_STRIP` in the resize or render path, route it through the hook
    too.
 
-`crates/gpui_base/Cargo.toml` is never edited. It names its dependencies with
-`workspace = true`, and the root `Cargo.toml` provides those keys:
+4. **No Fast engine.** `crates/gpui_base/Cargo.toml` has no `gpui-fast` or
+   `gpui-fast-platform` dependency, optional or dev, and the `gpui-fast`
+   feature is empty. `gpui-fast` declares `links = "gpui"`, as this
+   repository's `gpui` does, and Cargo rejects two such packages in one graph
+   even when the optional one is not enabled. This is the only edit to that manifest; keep
+   it when upstream changes the file, and do not add `gpui-fast*` keys to the
+   root `Cargo.toml`.
+
+Apart from fork change 4, `crates/gpui_base/Cargo.toml` is not edited. It names
+its dependencies with `workspace = true`, and the root `Cargo.toml` provides
+those keys:
 
 - `gpui`, `gpui_macros`, `gpui_platform`: the crates of this repository,
   already in `[workspace.dependencies]`.
 - `sum-tree`: points at this repository's `crates/sum_tree` (package
   `gpui_sum_tree`, the package upstream names).
-- `lsp-types`, `ropey`, `smol`, `tracing`, `gpui-fast`, `gpui-fast-platform`:
+- `lsp-types`, `ropey`, `smol`, `tracing`:
   copied from gpui-component's root `Cargo.toml`
   (`git show kit-upstream/main:Cargo.toml`). When an upstream GPUI merge
   changes one of these keys, keep ours.
