@@ -348,17 +348,32 @@ impl InputModeKind for EditorMode {
             .on_action(window.listener_for(entity, InputBaseState::on_action_toggle_comments))
             .on_action(window.listener_for(entity, InputBaseState::on_action_show_completions))
             .on_action(window.listener_for(entity, InputBaseState::on_action_show_hover))
+            .on_action(
+                window.listener_for(entity, InputBaseState::on_action_select_next_occurrence),
+            )
+            .on_action(
+                window.listener_for(entity, InputBaseState::on_action_select_all_occurrences),
+            )
             .on_action(window.listener_for(entity, InputBaseState::on_action_show_signature_help))
             .on_action(window.listener_for(entity, InputBaseState::on_action_signature_help_next))
             .on_action(
                 window.listener_for(entity, InputBaseState::on_action_signature_help_previous),
             )
             .on_action(window.listener_for(entity, InputBaseState::on_action_go_to_definition))
+            .on_action(window.listener_for(entity, InputBaseState::on_action_move_line_up))
+            .on_action(window.listener_for(entity, InputBaseState::on_action_move_line_down))
+            .on_action(window.listener_for(entity, InputBaseState::on_action_copy_line_up))
+            .on_action(window.listener_for(entity, InputBaseState::on_action_copy_line_down))
+            .on_action(window.listener_for(entity, InputBaseState::on_action_delete_line))
             .on_action(window.listener_for(entity, InputBaseState::on_action_rename))
     }
 }
 
 impl crate::input::kind::sealed::Sealed for EditorMode {
+    fn forget_selected_words(state: &mut InputBaseState<Self>) {
+        state.extras.selected_words.clear();
+    }
+
     fn inlay_hints(
         state: &InputBaseState<Self>,
     ) -> (
