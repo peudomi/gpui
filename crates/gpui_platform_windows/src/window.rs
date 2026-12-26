@@ -1499,19 +1499,27 @@ impl PlatformWindow for WindowsWindow {
             return;
         }
 
-        let hwnd = self.inner.hwnd;
+        let this = Rc::downgrade(&self.inner);
         self.inner
             .resources
             .executor
             .spawn(async move {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                // SAFETY: `GetActiveWindow` queries the calling thread's active window with no pointers.
+                if !this.is_registered() || this.hwnd == unsafe { GetActiveWindow() } {
+                    return;
+                }
                 let info = FLASHWINFO {
                     cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                    hwnd,
+                    hwnd: this.hwnd,
                     dwFlags: FLASHW_ALL,
                     uCount: 1,
                     dwTimeout: 0,
                 };
-                unsafe { FlashWindowEx(&info).ok().log_err() };
+                // SAFETY: `this` is registered on this UI thread and `info` lives for the call.
+                let _ = unsafe { FlashWindowEx(&info) };
             })
             .detach();
     }
@@ -1570,12 +1578,19 @@ impl PlatformWindow for WindowsWindow {
             self.state.pending_show.set(Some(SW_SHOWMINNOACTIVE));
             return;
         }
-        let hwnd = self.inner.hwnd;
+        let this = Rc::downgrade(&self.inner);
         self.inner
             .resources
             .executor
             .spawn(async move {
-                unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok().log_err() };
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                if !this.is_registered() {
+                    return;
+                }
+                // SAFETY: `this` is registered on this UI thread and the command takes no pointers.
+                unsafe { ShowWindowAsync(this.hwnd, SW_MINIMIZE).ok().log_err() };
             })
             .detach();
     }
@@ -2771,8 +2786,13 @@ fn apply_background_appearance(
         }
     }
 
-    current.set(next);
-    match next {
+    // Below 22621 nothing draws Mica, and the renderer clears a non-opaque window to alpha 0: a black window.
+    let drawn = match next {
+        MicaBackdrop | MicaAltBackdrop if build_number < 22621 => Opaque,
+        _ => next,
+    };
+    current.set(drawn);
+    match drawn {
         Opaque => set_window_composition_attribute(hwnd, build_number, None, 0),
         Transparent => set_window_composition_attribute(hwnd, build_number, None, 2),
         Blurred => set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4),
@@ -4983,6 +5003,27 @@ mod tests {
         })?;
         assert_eq!(before?, DWMSBT_MAINWINDOW);
         assert_eq!(after?, DWMSBT_NONE);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mica_request_below_build_22621_leaves_the_window_opaque() -> anyhow::Result<()> {
+        use gpui::WindowBackgroundAppearance::{
+            MicaAltBackdrop, MicaBackdrop, Opaque, Transparent,
+        };
+
+        let reported = with_custom_title_bar(|_, hwnd, _, platform| {
+            let state = &platform
+                .window_for_test(hwnd)
+                .unwrap()
+                .state
+                .background_appearance;
+            [MicaBackdrop, MicaAltBackdrop, Transparent].map(|requested| {
+                super::apply_background_appearance(hwnd, 19045, state, requested).unwrap();
+                state.get()
+            })
+        })?;
+        assert_eq!(reported, [Opaque, Opaque, Transparent]);
         Ok(())
     }
 

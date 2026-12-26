@@ -1984,7 +1984,7 @@ pub struct DivInspectorState {
     pub base_style: Box<StyleRefinement>,
     /// Inspects the bounds of the element.
     pub bounds: Bounds<Pixels>,
-    /// Size of the children of the element, or `bounds.size` if it has no children.
+    /// Size of the children of the element, excluding its padding, or zero if it has no children.
     pub content_size: Size<Pixels>,
 }
 
@@ -6384,6 +6384,86 @@ mod tests {
             window.focus(&skipped, cx);
             window.focus_next(cx);
             assert_eq!(window.focused(cx).as_ref(), Some(&second));
+        });
+    }
+
+    #[gpui::test]
+    fn empty_scroll_container_does_not_scroll_by_its_padding(cx: &mut TestAppContext) {
+        struct Viewport {
+            handle: ScrollHandle,
+            has_child: bool,
+        }
+
+        impl Render for Viewport {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("viewport")
+                    .size(px(100.))
+                    .p(px(12.))
+                    .overflow_scroll()
+                    .track_scroll(&self.handle)
+                    .when(self.has_child, |viewport| {
+                        viewport.child(div().flex_none().size(px(200.)))
+                    })
+            }
+        }
+
+        let handle = ScrollHandle::new();
+        let (view, mut cx) = cx.add_window_view(|_, _| Viewport {
+            handle: handle.clone(),
+            has_child: true,
+        });
+        let scroll = ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            ..Default::default()
+        };
+        cx.simulate_event(scroll.clone());
+        assert_eq!(handle.offset().y, px(-20.));
+
+        view.update(&mut cx, |view, cx| {
+            view.has_child = false;
+            cx.notify();
+        });
+        cx.run_frame();
+        assert_eq!(handle.max_offset(), Point::default());
+        assert_eq!(handle.offset(), Point::default());
+
+        cx.simulate_event(scroll);
+        assert_eq!(handle.offset(), Point::default());
+    }
+
+    #[gpui::test]
+    fn images_do_not_scroll_by_their_padding(cx: &mut TestAppContext) {
+        fn check(cx: &mut VisualTestContext, build: impl FnOnce(&ScrollHandle) -> AnyElement) {
+            let handle = ScrollHandle::new();
+            handle.set_offset(point(px(-20.), px(-20.)));
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                ScrollView::wrap(build(&handle), cx)
+            });
+            assert_eq!(handle.bounds().size, size(px(100.), px(100.)));
+            assert_eq!(handle.max_offset(), Point::default());
+            assert_eq!(handle.offset(), Point::default());
+        }
+
+        let mut cx = cx.add_empty_window();
+        check(&mut cx, |handle| {
+            crate::img(Arc::new(crate::RenderImage::for_test(1, 1, 1)))
+                .id("image")
+                .size_full()
+                .p(px(12.))
+                .overflow_scroll()
+                .track_scroll(handle)
+                .into_any_element()
+        });
+        check(&mut cx, |handle| {
+            crate::svg()
+                .id("svg")
+                .size_full()
+                .p(px(12.))
+                .overflow_scroll()
+                .track_scroll(handle)
+                .into_any_element()
         });
     }
 

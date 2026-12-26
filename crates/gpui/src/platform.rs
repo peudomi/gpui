@@ -90,7 +90,7 @@ use crate::{
 #[cfg(test)]
 use anyhow::Context as _;
 use anyhow::Result;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 use anyhow::bail;
 use futures::channel::oneshot;
 use gpui_scheduler::{Instant, Runnable, RunnableMeta};
@@ -248,7 +248,7 @@ impl ActivityGuard {
 }
 
 cfg_select! {
-    any(target_os = "linux", target_os = "freebsd") => {
+    any(target_os = "linux", target_os = "freebsd", target_os = "illumos") => {
         /// The graphical session to connect to: the variables that locate its display server, as
         /// some process sees them.
         ///
@@ -394,7 +394,7 @@ pub enum WindowingRequest {
     Windowed(GraphicalEnvironment),
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 bitflags::bitflags! {
     /// The windowing modes a platform may start in or switch to.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -787,7 +787,7 @@ pub struct SystemNotification {
     pub tag: SharedString,
     /// The notification's headline.
     pub title: SharedString,
-    /// Additional text displayed below the title.
+    /// Additional plain text displayed below the title. Markup is shown as written.
     pub body: SharedString,
     /// Buttons offered on the notification. Platforms that cannot display
     /// action buttons show the notification without them.
@@ -993,7 +993,7 @@ impl WindowButton {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
     fn index(&self) -> usize {
         match self {
             WindowButton::Minimize => 0,
@@ -1018,7 +1018,7 @@ pub struct WindowButtonLayout {
     pub right: [Option<WindowButton>; MAX_BUTTONS_PER_SIDE],
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 impl WindowButtonLayout {
     /// Returns the fallback button layout for Linux titlebars.
     pub fn linux_default() -> Self {
@@ -3621,7 +3621,7 @@ pub enum ClipboardKind {
     Standard,
     /// The primary selection, which holds the most recently selected text and is
     /// usually pasted with a middle click.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
     Primary,
     /// The [find pasteboard], which shares the current search string between apps.
     ///
