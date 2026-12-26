@@ -161,7 +161,7 @@ enum Event {
     PreciseScroll,
 }
 
-// XInput reports fractional coordinates for xdotool's integer device pixels.
+// The device pixel nearest a logical position.
 fn device_point(position: Point<Pixels>, scale: f32) -> Point<i32> {
     position.map(|v| (v.as_f32() * scale).round() as i32)
 }

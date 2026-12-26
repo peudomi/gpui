@@ -221,7 +221,8 @@ impl Element for Div {
             if let Some(handle) = &self.interactivity.tracked_scroll_handle {
                 handle.set_children(Vec::new());
             }
-            bounds.size
+            // Scroll clamping adds the container's padding to the child extent.
+            Default::default()
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             let mut children = Vec::with_capacity(request_layout.child_layout_ids.len());
             for child_layout_id in &request_layout.child_layout_ids {
