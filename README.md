@@ -193,6 +193,11 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
 - In `gpui_renderer_d3d11`, `RenderTargetKind::hwnd` matches the offscreen
   target under the same `headless-renderer` condition that declares it, so the
   crate builds with that feature and without `test-support`.
+- `CursorStyle::None` hides the system cursor while it is the active style, for
+  applications that draw their own pointer (a brush outline, for example). macOS
+  registers a transparent `NSCursor`, Windows sets a null cursor, X11 reuses
+  the invisible cursor of `hide_cursor_until_mouse_moves`, Wayland clears the
+  pointer surface, and the web backend sets the CSS cursor `none`.
 
 These changes are documented in detail, with code, rationale, and open
 questions, in [docs/fork](docs/fork/README.md).

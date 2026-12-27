@@ -937,8 +937,10 @@ impl WaylandClientState {
             return;
         };
         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &self.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
+        if let Some(cursor_shape_device) = &self.cursor_shape_device
+            && let Some(shape) = to_shape(style)
+        {
+            cursor_shape_device.set_shape(serial.as_raw(), shape);
             return;
         }
         let Some(focused_window) = self.mouse_focused_window.clone() else {
@@ -1474,8 +1476,10 @@ impl WaylandConnection {
         }
 
         let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-            cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
+        if let Some(cursor_shape_device) = &state.cursor_shape_device
+            && let Some(shape) = to_shape(style)
+        {
+            cursor_shape_device.set_shape(serial.as_raw(), shape);
         } else if let Some(focused_window) = &state.mouse_focused_window {
             // cursor-shape-v1 isn't supported, set the cursor using a surface.
             let wl_pointer = state
@@ -2556,8 +2560,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.enter_token = None;
                     state.restore_cursor_after_hide();
                     if let Some(style) = state.cursor_style {
-                        if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                            cursor_shape_device.set_shape(serial, to_shape(style));
+                        if let Some(cursor_shape_device) = &state.cursor_shape_device
+                            && let Some(shape) = to_shape(style)
+                        {
+                            cursor_shape_device.set_shape(serial, shape);
                         } else {
                             let scale = window.primary_output_scale();
                             state.cursor.set_icon(
@@ -2615,9 +2621,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             let serial = state.serial_tracker.get(SerialKind::MouseEnter);
                             state.cursor_style = Some(default_style);
 
-                            if let Some(cursor_shape_device) = &state.cursor_shape_device {
-                                cursor_shape_device
-                                    .set_shape(serial.as_raw(), to_shape(default_style));
+                            if let Some(cursor_shape_device) = &state.cursor_shape_device
+                                && let Some(shape) = to_shape(default_style)
+                            {
+                                cursor_shape_device.set_shape(serial.as_raw(), shape);
                             } else {
                                 // cursor-shape-v1 isn't supported, set the cursor using a surface.
                                 let wl_pointer = state

@@ -113,6 +113,7 @@ pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> 
         CursorStyle::ResizeUpLeftDownRight => IDC_SIZENWSE,
         CursorStyle::ResizeUpRightDownLeft => IDC_SIZENESW,
         CursorStyle::OperationNotAllowed => IDC_NO,
+        CursorStyle::None => return Ok(HCURSOR::default()),
     };
     // SAFETY: All names are predefined system cursors. Windows owns the shared handle.
     unsafe { LoadCursorW(None, name) }

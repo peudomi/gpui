@@ -98,6 +98,10 @@ impl Cursor {
         cursor_icon_names: &[&str],
         scale: i32,
     ) {
+        if cursor_icon_names.is_empty() {
+            wl_pointer.set_cursor(serial_id, None, 0, 0);
+            return;
+        }
         self.set_scaled_size(self.size * scale as u32);
 
         let Some(loaded_theme) = &mut self.loaded_theme else {

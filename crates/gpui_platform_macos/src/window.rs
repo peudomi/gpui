@@ -3179,8 +3179,25 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
             CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
+            CursorStyle::None => hidden_cursor(),
         }
     }
+}
+
+fn hidden_cursor() -> *mut AnyObject {
+    static CURSOR: OnceLock<usize> = OnceLock::new();
+    *CURSOR.get_or_init(|| {
+        let image = objc2_app_kit::NSImage::initWithSize(
+            objc2_app_kit::NSImage::alloc(),
+            NSSize::new(1., 1.),
+        );
+        let cursor = objc2_app_kit::NSCursor::initWithImage_hotSpot(
+            objc2_app_kit::NSCursor::alloc(),
+            &image,
+            NSPoint::new(0., 0.),
+        );
+        Retained::into_raw(cursor) as usize
+    }) as *mut AnyObject
 }
 
 extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
