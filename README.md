@@ -131,7 +131,9 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   dispatching pen input when a frame is due: Windows draws once the vsync
   thread has invalidated the window instead of waiting for `WM_PAINT`, which a
   steady stream of pointer messages keeps from arriving, and macOS extends the
-  key-input `draw_after_input` to claimed pen events.
+  key-input `draw_after_input` to claimed pen events. iOS draws after a
+  claimed Pencil touch when nothing has been presented since the last
+  `CADisplayLink` tick.
 - On an auto-sized axis, absolute padding is snapped as a pair: the sum of both
   sides is rounded to device pixels and split by the authored ratio. Ported
   from [gpui-ce](https://github.com/gpui-ce/gpui-ce) #217 (Apache-2.0).

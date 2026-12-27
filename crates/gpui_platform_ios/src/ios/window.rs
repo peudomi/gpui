@@ -243,9 +243,15 @@ impl MetalView {
     }
 
     fn handle_touches(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+        let mut pen_claimed = false;
         for touch in touches {
-            self.ivars()
-                .with_window(|window| window.handle_touch(&touch, event));
+            pen_claimed |= self
+                .ivars()
+                .with_window(|window| window.handle_touch(&touch, event))
+                .unwrap_or(false);
+        }
+        if pen_claimed {
+            self.ivars().with_window(IosWindowState::draw_after_pen);
         }
     }
 }
@@ -282,6 +288,7 @@ pub(crate) struct IosWindowState {
     input_handler: CallbackSlot<PlatformInputHandler>,
     request_frame_callback: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
     force_next_frame: Cell<bool>,
+    presented_since_tick: Cell<bool>,
     /// Callback for input events
     input_callback: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     /// Callback for active status changes
@@ -463,6 +470,7 @@ impl IosWindow {
             input_handler: CallbackSlot::default(),
             request_frame_callback: CallbackSlot::default(),
             force_next_frame: Cell::new(true),
+            presented_since_tick: Cell::new(false),
             input_callback: CallbackSlot::default(),
             active_status_callback: CallbackSlot::default(),
             visibility: Cell::new(WindowVisibility::Visible),
@@ -598,14 +606,15 @@ impl IosWindowState {
     /// Delivers a UIKit touch through GPUI's platform-neutral touch API.
     /// Pencil touches go to the pen input first and reach the touch API only
     /// when no element claims their stroke.
-    fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) {
+    fn handle_touch(&self, touch: &UITouch, event: Option<&UIEvent>) -> bool {
         if touch.r#type() == UITouchType::Pencil && self.pen.handle_touch(self, touch, event) {
-            return;
+            return true;
         }
         // Only the newest sample is delivered; UIKit's coalesced samples are
         // not replayed.
         let id = touch_id(touch);
         self.handle_touch_sample(touch, id);
+        false
     }
 
     fn handle_touch_sample(&self, touch: &UITouch, id: TouchId) {
@@ -726,6 +735,17 @@ impl IosWindowState {
     }
 
     pub(super) fn request_frame(&self) {
+        self.presented_since_tick.set(false);
+        self.draw_frame();
+    }
+
+    fn draw_after_pen(&self) {
+        if !self.presented_since_tick.get() {
+            self.draw_frame();
+        }
+    }
+
+    fn draw_frame(&self) {
         self.request_frame_callback.with(|callback| {
             let force_render = self.force_next_frame.replace(false);
             callback(RequestFrameOptions {
@@ -1111,6 +1131,7 @@ impl PlatformWindow for IosWindow {
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.renderer.lock().draw(scene);
+        self.presented_since_tick.set(true);
         gpui::DrawOutcome::Presented
     }
 
