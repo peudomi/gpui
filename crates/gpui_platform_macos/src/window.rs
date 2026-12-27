@@ -3492,6 +3492,8 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             if native_event_type == NSEventType::LeftMouseDown {
                 lock.first_mouse = false;
             }
+            drop(lock);
+            draw_after_input(this);
             return;
         }
     }

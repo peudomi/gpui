@@ -127,7 +127,11 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   with tablet data and `NSEventTypeTabletPoint` events, tracks the pen in
   proximity with a local event monitor, and turns mouse coalescing off while
   the pen is in proximity. The pen example moved to `crates/gpui/examples/pen`
-  and runs on Windows, macOS and iOS.
+  and runs on Windows, macOS and iOS. Windows and macOS draw right after
+  dispatching pen input when a frame is due: Windows draws once the vsync
+  thread has invalidated the window instead of waiting for `WM_PAINT`, which a
+  steady stream of pointer messages keeps from arriving, and macOS extends the
+  key-input `draw_after_input` to claimed pen events.
 - On an auto-sized axis, absolute padding is snapped as a pair: the sum of both
   sides is rounded to device pixels and split by the authored ratio. Ported
   from [gpui-ce](https://github.com/gpui-ce/gpui-ce) #217 (Apache-2.0).

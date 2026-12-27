@@ -386,12 +386,20 @@ impl WindowsWindowInner {
 
     fn handle_pointer_msg(&self, handle: HWND, msg: u32, wparam: WPARAM) -> Option<isize> {
         let scale_factor = self.state.scale_factor.get();
-        self.dispatch_pen_events(self.state.pen.poll_wintab(handle, scale_factor));
-        match self.state.pen.pointer(handle, msg, wparam, scale_factor)? {
-            crate::pen::PointerAction::Dispatch(event) => self.dispatch_pen(event).then_some(0),
-            crate::pen::PointerAction::Consume => Some(0),
-            crate::pen::PointerAction::Default => None,
+        let mut dispatched =
+            self.dispatch_pen_events(self.state.pen.poll_wintab(handle, scale_factor));
+        let result = match self.state.pen.pointer(handle, msg, wparam, scale_factor) {
+            Some(crate::pen::PointerAction::Dispatch(event)) => {
+                dispatched = true;
+                self.dispatch_pen(event).then_some(0)
+            }
+            Some(crate::pen::PointerAction::Consume) => Some(0),
+            Some(crate::pen::PointerAction::Default) | None => None,
+        };
+        if dispatched {
+            self.draw_after_pen(handle);
         }
+        result
     }
 
     fn handle_wintab_msg(
@@ -408,13 +416,26 @@ impl WindowsWindowInner {
             lparam,
             self.state.scale_factor.get(),
         )?;
-        self.dispatch_pen_events(events);
+        if self.dispatch_pen_events(events) {
+            self.draw_after_pen(handle);
+        }
         Some(0)
     }
 
-    fn dispatch_pen_events(&self, events: impl IntoIterator<Item = PenEvent>) {
+    fn dispatch_pen_events(&self, events: impl IntoIterator<Item = PenEvent>) -> bool {
+        let mut dispatched = false;
         for event in events {
             self.dispatch_pen(event);
+            dispatched = true;
+        }
+        dispatched
+    }
+
+    // WM_PAINT waits for an empty queue, so a steady pen stream would starve it.
+    fn draw_after_pen(&self, handle: HWND) {
+        // SAFETY: `handle` is this live window, which is handling a message.
+        if unsafe { GetUpdateRect(handle, None, false) }.as_bool() {
+            self.draw_window(handle, false);
         }
     }
 
@@ -430,11 +451,13 @@ impl WindowsWindowInner {
     }
 
     fn pen_consumes_mouse(&self, handle: HWND, down: bool, up: bool) -> bool {
-        self.dispatch_pen_events(
+        if self.dispatch_pen_events(
             self.state
                 .pen
                 .poll_wintab(handle, self.state.scale_factor.get()),
-        );
+        ) {
+            self.draw_after_pen(handle);
+        }
         self.state.pen.consumes_mouse(down, up)
     }
 
