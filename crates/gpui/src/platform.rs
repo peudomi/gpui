@@ -1487,10 +1487,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
     }
-    /// Registers the callback that identifies the window control under the pointer.
+    /// Registers the callback that identifies the window control at a point in
+    /// logical client coordinates.
     fn on_hit_test_window_control(
         &self,
-        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::WindowControlArea>>,
     ) {
     }
     fn start_window_move(&self) {}
@@ -3170,7 +3171,8 @@ pub struct WindowOptions {
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
 
-    /// Window icon in BGRA order (X11 only).
+    /// Window icon in BGRA order. Used on X11, and on Wayland compositors that support
+    /// `xdg-toplevel-icon-v1`. Wayland needs a square image: no icon is set otherwise.
     pub icon: Option<Arc<crate::BgraImage>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
@@ -3235,8 +3237,7 @@ pub struct WindowParams {
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub show: bool,
 
-    /// An image to set as the window icon (x11 only)
-    #[cfg_attr(feature = "wayland", allow(dead_code))]
+    /// An image to set as the window icon (X11 and Wayland)
     pub icon: Option<Arc<crate::BgraImage>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
@@ -3452,6 +3453,9 @@ pub struct PathPromptOptions {
     pub directories: bool,
     /// Should the prompt allow multiple files to be selected?
     pub multiple: bool,
+    /// Suggests where the file picker should open. The platform may ignore
+    /// this hint. Use `None` to keep the platform default.
+    pub starting_directory: Option<PathBuf>,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
 }
