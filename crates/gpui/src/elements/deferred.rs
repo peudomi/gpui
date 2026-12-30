@@ -429,7 +429,7 @@ mod tests {
                 }
             });
             cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(painted_colors_at(window, target), colors);
             });
             cx.simulate_click(target, Modifiers::none());
@@ -525,7 +525,7 @@ mod tests {
                 cx.notify();
             });
             cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert_eq!(painted_colors_at(window, target), colors);
             });
             assert_eq!(renders.get(), 1, "panel should reuse its cache");

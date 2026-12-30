@@ -190,7 +190,7 @@ struct WindowsWindowState {
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
     hovered: Cell<bool>,
-    mouse_tracking: Cell<bool>,
+    mouse_tracking: Cell<Option<MouseArea>>,
     last_visibility: Cell<Option<WindowVisibility>>,
     direct_manipulation: DirectManipulationHandler,
     pub(crate) pen: crate::pen::PenInput,
@@ -293,7 +293,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
-            mouse_tracking: Cell::new(false),
+            mouse_tracking: Cell::new(None),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
@@ -880,7 +880,8 @@ struct Callbacks {
     display_changed: Cell<Option<Box<dyn FnMut()>>>,
     should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
     close: Cell<Option<Box<dyn FnOnce()>>>,
-    hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
+    hit_test_window_control:
+        Cell<Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>>,
     appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
@@ -1695,7 +1696,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.callbacks.close.set(Some(callback));
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
         self.inner
             .state
             .callbacks
@@ -2293,6 +2297,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 
         Ok(())
     }
+}
+
+/// The part of a window whose pointer moves and leaves Windows reports separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MouseArea {
+    Client,
+    NonClient,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3208,7 +3219,7 @@ mod tests {
                     }
                 })));
                 // A synchronous GPUI draw, unlike WM_PAINT, does not hold DrawCoordinator.
-                cx.update_window(outer.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+                cx.update_window(outer.into(), |_, window, cx| window.draw(cx))?;
                 anyhow::ensure!(task.take().is_none() && !rendered.get());
                 anyhow::ensure!(
                     request_frames(&vsync, &worker) && is_invalidated(hwnd),
@@ -3862,7 +3873,7 @@ mod tests {
                     .hit_test_window_control
                     .set(Some(Box::new({
                         let hit_tests = hit_tests.clone();
-                        move || {
+                        move |_| {
                             hit_tests.update(|count| count + 1);
                             Some(WindowControlArea::Close)
                         }
@@ -4012,6 +4023,45 @@ mod tests {
     }
 
     #[test]
+    fn caption_hit_test_uses_the_requested_client_point() -> anyhow::Result<()> {
+        use gpui::WindowControlArea;
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{SendMessageW, WM_NCHITTEST},
+        };
+
+        let (hit, observed, expected) = with_custom_title_bar(|window, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let observed = Rc::new(Cell::new(None));
+            inner
+                .state
+                .callbacks
+                .hit_test_window_control
+                .set(Some(Box::new({
+                    let observed = observed.clone();
+                    move |position| {
+                        observed.set(Some(position));
+                        Some(WindowControlArea::Close)
+                    }
+                })));
+            let mut screen = POINT { x: 64, y: 48 };
+            let expected = crate::util::logical_point(64., 48., window.scale_factor());
+            // SAFETY: The HWND belongs to this thread and screen is writable.
+            let hit = unsafe {
+                ClientToScreen(hwnd, &mut screen).ok().unwrap();
+                let point = LPARAM((screen.x as u16 as u32 | (screen.y as u32) << 16) as isize);
+                SendMessageW(hwnd, WM_NCHITTEST, None, Some(point)).0
+            };
+            (hit, observed.get(), expected)
+        })?;
+        assert_eq!(hit, HTCLOSE as isize);
+        assert_eq!(observed, Some(expected));
+        Ok(())
+    }
+
+    #[test]
     fn captured_caption_release_respects_resize_border() -> anyhow::Result<()> {
         use gpui::{DispatchEventResult, PlatformInput, WindowControlArea};
         use std::rc::Rc;
@@ -4046,7 +4096,7 @@ mod tests {
                     .state
                     .callbacks
                     .hit_test_window_control
-                    .set(Some(Box::new(|| Some(WindowControlArea::Close))));
+                    .set(Some(Box::new(|_| Some(WindowControlArea::Close))));
                 let border = SendMessageW(hwnd, WM_NCHITTEST, None, Some(pack(edge))).0;
                 ScreenToClient(hwnd, &mut edge).ok().unwrap();
                 (down, edge, border)
@@ -4067,7 +4117,7 @@ mod tests {
                     .hit_test_window_control
                     .set(Some(Box::new({
                         let hit = hit.clone();
-                        move || hit.get()
+                        move |_| hit.get()
                     })));
                 inner.state.callbacks.input.set(Some(Box::new(move |event| {
                     if matches!(event, PlatformInput::MouseUp(_)) {
