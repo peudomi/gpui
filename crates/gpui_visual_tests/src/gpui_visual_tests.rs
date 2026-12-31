@@ -33,8 +33,8 @@ mod scenes;
 pub use manifest::{ImageEntry, MANIFEST_FILE, Manifest, Platform, Runner, SceneEntry};
 #[cfg(feature = "test-support")]
 pub use render::{
-    FALLBACK_FONTS, RenderOptions, RenderedImage, SceneRenderer, TOFU_FONT, ViewCaching,
-    bundled_fonts, fallback_fonts,
+    FALLBACK_FONTS, InitialWindow, Redraw, RenderOptions, RenderedImage, SceneRenderer, TOFU_FONT,
+    ViewCaching, bundled_fonts, fallback_fonts,
 };
 #[cfg(feature = "test-support")]
 pub use scene::{
@@ -42,4 +42,6 @@ pub use scene::{
     SceneSpec, Variant, Variants, WHOLE_AND_FRACTIONAL_SCALES,
 };
 #[cfg(feature = "test-support")]
-pub use scenes::{SCRIPT_SAMPLES, WRAPPED_SCRIPT_SAMPLES, atlas_filler, catalog};
+pub use scenes::{
+    SCRIPT_SAMPLES, StyleCase, WRAPPED_SCRIPT_SAMPLES, atlas_filler, catalog, style_cases,
+};

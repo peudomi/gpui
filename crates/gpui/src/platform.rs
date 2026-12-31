@@ -201,7 +201,10 @@ bitflags::bitflags! {
 /// Converts a refresh rate in hertz to the time between refreshes, rejecting
 /// the zero, negative, and non-finite rates platforms use to mean "unknown".
 pub fn refresh_interval_from_hz(hertz: f64) -> Option<Duration> {
-    (hertz.is_finite() && hertz > 0.0).then(|| Duration::from_secs_f64(1.0 / hertz))
+    if !hertz.is_finite() || hertz <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(1.0 / hertz).ok()
 }
 
 /// Controls whether the application participates in the system's foreground UI.
@@ -1879,7 +1882,8 @@ pub trait PlatformTextSystem: Send + Sync {
     }
     /// Returns the selected face for consumers that need outlines, such as SVG text.
     /// Backends that copy or reconstruct font files should reuse the bytes across calls.
-    /// Returns `None` when the platform does not expose the font file.
+    /// Returns `None` when the platform does not expose the font file, or when the file
+    /// stores its glyphs only in formats that OpenType libraries can't read.
     fn font_data(&self, _font_id: FontId) -> Option<FontData> {
         None
     }
@@ -2152,6 +2156,11 @@ pub trait PlatformAtlas {
         DevicePixels(i32::MAX)
     }
 
+    /// Returns the tile for `key`, building and uploading it if it isn't cached.
+    ///
+    /// For [`AtlasTextureKind::Polychrome`] keys, the builder returns BGRA8 pixels with
+    /// straight alpha. The atlas premultiplies them before upload.
+    ///
     /// The builder runs with the atlas mutably borrowed and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
@@ -2195,6 +2204,11 @@ pub trait PlatformAtlas {
 
 #[doc(hidden)]
 pub trait AtlasBackend {
+    /// Allocates a tile and uploads `bytes` to it.
+    ///
+    /// [`AtlasTextureKind::Polychrome`] tiles arrive as BGRA8 with premultiplied alpha.
+    /// Shaders that sample them must scale all four channels by opacity and coverage, and
+    /// blend with a source color factor of one.
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -2259,6 +2273,17 @@ impl<Backend: Default> Default for AtlasState<Backend> {
     }
 }
 
+// Linear filtering interpolates channels independently. Weight colors by coverage
+// before sampling so transparent texels can't tint their neighbors.
+fn premultiply_bgra(bytes: &mut Cow<'_, [u8]>) {
+    if bytes.chunks_exact(4).all(|pixel| pixel[3] == 255) {
+        return;
+    }
+    for pixel in bytes.to_mut().as_chunks_mut().0 {
+        crate::color::premultiply(pixel);
+    }
+}
+
 impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn get_or_insert_with<'a>(
         &mut self,
@@ -2292,13 +2317,18 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes, svg_size)) = build()? else {
+                let Some((size, mut bytes, svg_size)) = build()? else {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                let tile =
-                    self.backend
-                        .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
+                let kind = entry.key().texture_kind();
+                match kind {
+                    AtlasTextureKind::Polychrome => premultiply_bgra(&mut bytes),
+                    AtlasTextureKind::Monochrome
+                    | AtlasTextureKind::Subpixel
+                    | AtlasTextureKind::PolychromeWide => {}
+                }
+                let tile = self.backend.insert(kind, is_image, size, &bytes)?;
                 Ok(Some(*entry.insert(AtlasEntry { tile, svg_size })))
             }
         }
@@ -4131,7 +4161,7 @@ mod tests {
             refresh_interval_from_hz(120.0),
             Some(Duration::from_secs(1) / 120)
         );
-        for unknown in [0.0, -60.0, f64::NAN, f64::INFINITY] {
+        for unknown in [0.0, -60.0, f64::NAN, f64::INFINITY, 1e-20] {
             assert_eq!(refresh_interval_from_hz(unknown), None);
         }
     }

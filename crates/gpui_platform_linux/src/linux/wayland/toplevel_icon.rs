@@ -73,15 +73,8 @@ fn argb8888(image: &BgraImage) -> anyhow::Result<(i32, Vec<u8>)> {
         size.height.0
     );
     let mut pixels = image.as_bytes().to_vec();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        let [blue, green, red, alpha] = *pixel;
-        let premultiply = |channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
-        *pixel = [
-            premultiply(blue),
-            premultiply(green),
-            premultiply(red),
-            alpha,
-        ];
+    for pixel in pixels.as_chunks_mut().0 {
+        gpui::premultiply(pixel);
     }
     Ok((size.width.0, pixels))
 }

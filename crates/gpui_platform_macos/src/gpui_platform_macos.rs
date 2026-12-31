@@ -80,7 +80,7 @@ impl NSStringExt for *mut AnyObject {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct NSRange {
     location: NSUInteger,
     length: NSUInteger,
@@ -101,7 +101,7 @@ impl NSRange {
     fn to_range(self) -> Option<Range<usize>> {
         if self.is_valid() {
             let start = self.location;
-            let end = start + self.length;
+            let end = start.checked_add(self.length)?;
             Some(start..end)
         } else {
             None

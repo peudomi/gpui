@@ -44,7 +44,7 @@ use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
-    XimHandler, button_or_scroll_from_event_detail, check_reply,
+    XimComposition, XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
     pressed_button_from_mask, xcb_flush,
@@ -231,7 +231,7 @@ pub(crate) struct X11ClientState {
 
     pub(crate) compose_state: Option<xkbc::compose::State>,
     pub(crate) pre_edit_text: Option<String>,
-    pub(crate) composing: bool,
+    pub(crate) xim_composition: XimComposition,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
@@ -287,7 +287,7 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
-        if state.composing || state.ximc.is_none() {
+        if state.xim_composition.is_composing() || state.ximc.is_none() {
             return;
         }
 
@@ -555,7 +555,7 @@ impl X11Connection {
                 compose_state,
                 pre_edit_text: None,
                 pre_key_char_down: None,
-                composing: false,
+                xim_composition: XimComposition::default(),
 
                 cursor_handle,
                 cursor_styles: FxHashMap::default(),
@@ -881,7 +881,7 @@ impl X11Client {
 
     pub(crate) fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
-        state.composing = false;
+        state.xim_composition.reset();
         if let Some(mut ximc) = state.ximc.take() {
             if let Some(xim_handler) = state.xim_handler.as_ref() {
                 ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
@@ -1276,7 +1276,14 @@ impl X11Client {
 
                 let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
 
-                if state.composing && state.ximc.is_some() {
+                if state.xim_composition.is_composing() && state.ximc.is_some() {
+                    let pressed_composing_window = state
+                        .xim_handler
+                        .as_ref()
+                        .is_some_and(|handler| handler.window == event.event);
+                    if pressed_composing_window {
+                        state.xim_composition.keep_on_press(event.time);
+                    }
                     drop(state);
                     self.reset_ime();
                     window.handle_ime(ImeInput::UnmarkText);
@@ -1530,6 +1537,9 @@ impl X11Client {
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
             XimCallbackEvent::XimXEvent(event) => {
+                if let Event::KeyPress(key) = &event {
+                    self.0.borrow_mut().xim_composition.key_returned(key.time);
+                }
                 self.handle_event(event);
             }
             XimCallbackEvent::XimCommitEvent(window, text) => {
@@ -1577,10 +1587,10 @@ impl X11Client {
             log::error!("bug: Failed to get window for XIM commit");
             return None;
         };
-        let mut state = self.0.borrow_mut();
-        state.composing = false;
-        drop(state);
-        window.handle_ime(ImeInput::InsertText(text));
+        let input = self.0.borrow_mut().xim_composition.commit(text);
+        if let Some(input) = input {
+            window.handle_ime(input);
+        }
         Some(())
     }
 
@@ -1592,9 +1602,9 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
-        state.composing = !text.is_empty();
+        let input = state.xim_composition.preedit(text);
         drop(state);
-        window.handle_ime(ImeInput::from_xim_preedit(text));
+        window.handle_ime(input);
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = ximc

@@ -1280,6 +1280,9 @@ impl WindowsPlatformInner {
             }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(),
+            // `taskkill` sends this here when the process has no open window. The default handler
+            // would destroy this window, and wakes for foreground tasks could no longer be posted.
+            WM_CLOSE => Some(0),
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
             _ => None,
@@ -2536,6 +2539,39 @@ mod tests {
         assert_eq!(platform.power_mode(), PowerMode::LowPower);
         pump();
         assert_eq!(*events.borrow(), ["power mode"]);
+    }
+
+    #[test]
+    fn test_close_request_keeps_platform_window() {
+        use super::WindowsPlatform;
+        use gpui::Platform as _;
+        use std::{cell::Cell, rc::Rc};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_CLOSE,
+        };
+
+        let platform = WindowsPlatform::new(true).unwrap();
+        // SAFETY: The platform window belongs to this thread, and WM_CLOSE carries no data.
+        unsafe { SendMessageW(platform.handle, WM_CLOSE, None, None) };
+        // SAFETY: IsWindow accepts any handle, including one of a destroyed window.
+        assert!(unsafe { IsWindow(Some(platform.handle)) }.as_bool());
+
+        let ran = Rc::new(Cell::new(false));
+        platform
+            .foreground_executor()
+            .spawn({
+                let ran = ran.clone();
+                async move { ran.set(true) }
+            })
+            .detach();
+        let mut message = MSG::default();
+        // SAFETY: Dispatch only messages removed from this thread's queue.
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+        }
+        assert!(ran.get());
     }
 
     #[test]

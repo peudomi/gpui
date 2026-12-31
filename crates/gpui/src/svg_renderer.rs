@@ -131,7 +131,7 @@ impl SvgRenderer {
         let contains_raster_image = AtomicBool::new(false);
         let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
         let resolvers = usvg::Resolvers {
-            font: &SvgFonts(&self.text_system),
+            font: &SvgFonts::new(&self.text_system),
             image_href: usvg::ImageHrefResolver {
                 resolve_data: Box::new(|mime, bytes, options, resolvers| {
                     let image = resolve_data(mime, bytes, options, resolvers)?;
@@ -485,11 +485,33 @@ fn rasterize_tree(
     Ok(pixmap)
 }
 
-struct SvgFonts<'a>(&'a TextSystem);
+struct SvgFonts<'a> {
+    text_system: &'a TextSystem,
+    /// Backends may copy a font file for each request, so keep those that selecting a
+    /// font loaded until usvg asks for them.
+    loaded: Mutex<FxHashMap<FontId, Option<crate::FontData>>>,
+}
+
+impl<'a> SvgFonts<'a> {
+    fn new(text_system: &'a TextSystem) -> Self {
+        Self {
+            text_system,
+            loaded: Mutex::default(),
+        }
+    }
+
+    fn font_data(&self, id: FontId) -> Option<crate::FontData> {
+        self.loaded
+            .lock()
+            .entry(id)
+            .or_insert_with(|| self.text_system.platform().font_data(id))
+            .clone()
+    }
+}
 
 impl FontResolver for SvgFonts<'_> {
     fn select_font(&self, font: &usvg::Font) -> Option<FontKey> {
-        let generic = |family| self.0.platform().generic_font_family(family);
+        let generic = |family| self.text_system.platform().generic_font_family(family);
         let families = font.families().iter().filter_map(|family| match family {
             usvg::FontFamily::Named(name) => Some(name.clone().into()),
             usvg::FontFamily::Serif => generic(GenericFontFamily::Serif),
@@ -498,6 +520,7 @@ impl FontResolver for SvgFonts<'_> {
             usvg::FontFamily::Cursive => generic(GenericFontFamily::Cursive),
             usvg::FontFamily::Fantasy => generic(GenericFontFamily::Fantasy),
         });
+        let families = families.collect::<SmallVec<[SharedString; 4]>>();
         let descriptor = Font {
             weight: FontWeight(f32::from(font.weight())),
             style: match font.style() {
@@ -507,8 +530,8 @@ impl FontResolver for SvgFonts<'_> {
             },
             ..Font::default()
         };
-        self.0
-            .resolve_font_stack(descriptor, families)
+        self.text_system
+            .resolve_font_stack(descriptor, &families, |id| self.font_data(id).is_some())
             .map(|id| FontKey(id.0 as u64))
     }
 
@@ -518,15 +541,14 @@ impl FontResolver for SvgFonts<'_> {
             .map(|key| FontId(key.0 as usize))
             .collect::<SmallVec<[_; 4]>>();
         let id = self
-            .0
+            .text_system
             .platform()
             .fallback_font(*excluded.first()?, ch, &excluded)?;
         Some(FontKey(id.0 as u64))
     }
 
     fn load(&self, key: FontKey) -> Option<FontData> {
-        let crate::FontData { data, index } =
-            self.0.platform().font_data(FontId(key.0 as usize))?;
+        let crate::FontData { data, index } = self.font_data(FontId(key.0 as usize))?;
         Some(FontData { data, index })
     }
 }
@@ -594,6 +616,7 @@ mod tests {
                 }
                 "IBM Plex Sans" => Ok(FontId(0)),
                 "Lilex" => Ok(FontId(1)),
+                "Without Data" => Ok(FontId(usize::MAX)),
                 name => anyhow::bail!("unknown font: {name}"),
             }
         }
@@ -902,6 +925,34 @@ mod tests {
         };
         let glyph = &line.layouted()[0].positioned_glyphs[0];
         assert!(tree.font(glyph.font).unwrap().as_bytes() == IBM_PLEX_REGULAR);
+        Ok(())
+    }
+
+    #[test]
+    fn families_without_font_data_are_skipped() -> Result<()> {
+        for (families, expected) in [
+            ("Without Data, Lilex", LILEX_REGULAR),
+            // The system fallback stack starts with Lilex.
+            ("Without Data", LILEX_REGULAR),
+            ("Without Data, IBM Plex Sans, Lilex", IBM_PLEX_REGULAR),
+        ] {
+            let ParsedSvg { tree, .. } = test_renderer().parse_svg(
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+                        <text id="line" y="25" font-family="{families}">M</text>
+                    </svg>"#
+                )
+                .as_bytes(),
+            )?;
+            let Some(usvg::Node::Text(line)) = tree.node_by_id("line") else {
+                panic!("{families:?} drew no text");
+            };
+            let glyph = &line.layouted()[0].positioned_glyphs[0];
+            assert!(
+                tree.font(glyph.font).unwrap().as_bytes() == expected,
+                "{families:?} selected the wrong face"
+            );
+        }
         Ok(())
     }
 

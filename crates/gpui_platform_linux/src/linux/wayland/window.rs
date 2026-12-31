@@ -116,6 +116,7 @@ pub(super) struct WaylandWindowState {
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
+    fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     outputs: FxHashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
@@ -622,6 +623,7 @@ impl WaylandWindowState {
         surface_state: WaylandSurfaceState,
         appearance: WindowAppearance,
         viewport: Option<wp_viewport::WpViewport>,
+        fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
         client: WaylandClientStatePtr,
         globals: Globals,
         gpu_context: gpui_renderer_wgpu::GpuContext,
@@ -683,6 +685,7 @@ impl WaylandWindowState {
             kde_blur: None,
             background_effects: None,
             viewport,
+            fractional_scale,
             globals,
             outputs: FxHashMap::default(),
             display: None,
@@ -842,6 +845,13 @@ impl Drop for WaylandWindow {
             viewport.destroy();
         }
 
+        // The compositor keeps the fractional scale object until it is destroyed, even
+        // after its wl_surface is gone.
+        // See https://wayland.app/protocols/fractional-scale-v1#wp_fractional_scale_v1
+        if let Some(fractional_scale) = &state.fractional_scale {
+            fractional_scale.destroy();
+        }
+
         // The wl_surface itself should always be destroyed last.
         state.surface.destroy();
 
@@ -889,9 +899,10 @@ impl WaylandWindow {
             target_output,
         )?;
 
-        if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
-            fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
-        }
+        let fractional_scale = globals
+            .fractional_scale_manager
+            .as_ref()
+            .map(|manager| manager.get_fractional_scale(&surface, &globals.qh, surface.id()));
 
         let viewport = globals
             .viewporter
@@ -906,6 +917,7 @@ impl WaylandWindow {
                 surface_state,
                 appearance,
                 viewport,
+                fractional_scale,
                 client,
                 globals,
                 gpu_context,
@@ -932,6 +944,11 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn surface(&self) -> wl_surface::WlSurface {
         self.state.borrow().surface.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fractional_scale(&self) -> Option<wp_fractional_scale_v1::WpFractionalScaleV1> {
+        self.state.borrow().fractional_scale.clone()
     }
 
     pub(crate) fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {

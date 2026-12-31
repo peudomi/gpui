@@ -266,6 +266,69 @@ fn images_sample_only_inside_their_tile() -> Result<()> {
     Ok(())
 }
 
+/// Filtering weights each texel by its own alpha before blending over black.
+#[test]
+fn enlarged_images_filter_colors_in_proportion_to_alpha() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let transparent_blue = [0, 0, 255, 0];
+    let quarter_blue = [0, 0, 255, 64];
+    let bytes = [RED, transparent_blue, RED, quarter_blue]
+        .map(bgra)
+        .concat();
+    let tile = insert_image(&*atlas, 1, device_size(2, 2), &bytes)?;
+
+    // An odd width puts the center pixel halfway between the two columns.
+    let image = renderer.render_scene_to_image(&sprite_scene(tile, 65.), device_size(65, 65))?;
+    assert_pixel(&image, 32, 4, [128, 0, 0, 255]);
+    assert_pixel(&image, 32, 60, [128, 0, 32, 255]);
+    Ok(())
+}
+
+/// Opacity, rounded corners and grayscale scale a translucent image's color and alpha alike.
+#[test]
+fn translucent_images_blend_with_opacity_corners_and_grayscale() -> Result<()> {
+    const SIDE: f32 = 32.;
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let size = device_size(2, 2);
+    let white = insert_image(&*atlas, 1, size, &bgra([255, 255, 255, 128]).repeat(4))?;
+    let red = insert_image(&*atlas, 2, size, &bgra([255, 0, 0, 128]).repeat(4))?;
+    let mut render_over_blue = |sprite: PolychromeSprite| {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., SIDE, SIDE, gpui::blue()));
+        scene.insert_primitive(sprite);
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(SIDE as i32, SIDE as i32))
+    };
+
+    let faded = PolychromeSprite {
+        opacity: 0.5,
+        ..sprite(white, SIDE)
+    };
+    // A quarter of white over blue.
+    let blended = [64, 64, 255, 255];
+    assert_pixel(&render_over_blue(faded)?, 16, 16, blended);
+
+    let rounded = render_over_blue(PolychromeSprite {
+        corner_radii: Corners::all(ScaledPixels(12.)),
+        ..faded
+    })?;
+    assert_pixel(&rounded, 16, 16, blended);
+    assert_pixel(&rounded, 0, 0, BLUE);
+    // The corner's edge passes almost through this pixel's center and covers 48% of it.
+    assert_pixel(&rounded, 3, 3, [31, 31, 255, 255]);
+
+    let grayscale = render_over_blue(PolychromeSprite {
+        grayscale: true.into(),
+        opacity: 0.5,
+        ..sprite(red, SIDE)
+    })?;
+    // Red's luminance is 54, a quarter of which goes over three quarters of blue.
+    assert_pixel(&grayscale, 16, 16, [14, 14, 205, 255]);
+    Ok(())
+}
+
 #[test]
 fn svg_dimensions_follow_the_atlas_tile() -> Result<()> {
     let renderer = headless_renderer()?;
@@ -487,8 +550,8 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
     }
 }
 
-/// A scene drawing `tile` as a square `side` pixels wide at the origin.
-fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
+/// `tile` as an opaque square `side` pixels wide at the origin.
+fn sprite(tile: AtlasTile, side: f32) -> PolychromeSprite {
     let bounds = Bounds {
         origin: Point::default(),
         size: Size {
@@ -496,8 +559,7 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
             height: ScaledPixels(side),
         },
     };
-    let mut scene = Scene::default();
-    scene.insert_primitive(PolychromeSprite {
+    PolychromeSprite {
         order: 0,
         corner_smoothing: 0.,
         tile,
@@ -509,7 +571,13 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
             ..Default::default()
         },
         corner_radii: Corners::default(),
-    });
+    }
+}
+
+/// A scene drawing `tile` as a square `side` pixels wide at the origin.
+fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
+    let mut scene = Scene::default();
+    scene.insert_primitive(sprite(tile, side));
     scene.finish();
     scene
 }

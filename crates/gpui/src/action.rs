@@ -422,14 +422,15 @@ mod no_action {
     actions!(
         gpui,
         [
-            /// Action with special handling which unbinds the keybinding this is associated with,
-            /// if it is the highest precedence match.
+            /// Action with special handling which disables all bindings for the same keystrokes that
+            /// have lower precedence, unless they come from a stronger source.
+            ///
+            /// In keymap JSON this is written as `null`.
             NoAction
         ]
     );
 
-    /// Action with special handling which unbinds later bindings for the same keystrokes when they
-    /// dispatch the named action, regardless of that action's context.
+    /// Like [`NoAction`], but only disables bindings that dispatch the named action.
     ///
     /// In keymap JSON this is written as:
     ///

@@ -422,12 +422,28 @@ pub(crate) fn find_fallback<T>(
         .find_map(|descriptor| from_descriptor(&descriptor))
 }
 
+const CFF: u32 = u32::from_be_bytes(*b"CFF ");
+const CFF2: u32 = u32::from_be_bytes(*b"CFF2");
+
+/// Whether consumers of the font file can draw its glyphs. Core Text also draws formats
+/// that Skrifa can't read, such as the `hvgl` outlines of PingFang in recent macOS versions.
+/// See <https://github.com/googlefonts/fontations/issues/1369>.
+pub(crate) fn has_readable_glyphs(font: &CTFont) -> bool {
+    const GLYF: u32 = u32::from_be_bytes(*b"glyf");
+    const SBIX: u32 = u32::from_be_bytes(*b"sbix");
+    const CBDT: u32 = u32::from_be_bytes(*b"CBDT");
+    const COLR: u32 = u32::from_be_bytes(*b"COLR");
+    const SVG: u32 = u32::from_be_bytes(*b"SVG ");
+    font.get_available_font_tables().is_some_and(|tags| {
+        tags.iter()
+            .any(|tag| matches!(*tag, GLYF | CFF | CFF2 | SBIX | CBDT | COLR | SVG))
+    })
+}
+
 /// Rebuild the selected face as a standalone SFNT, even if it came from a collection.
 pub(crate) fn serialize_face(font: &CTFont) -> Option<Vec<u8>> {
     const HEAD: u32 = u32::from_be_bytes(*b"head");
     const DSIG: u32 = u32::from_be_bytes(*b"DSIG");
-    const CFF: u32 = u32::from_be_bytes(*b"CFF ");
-    const CFF2: u32 = u32::from_be_bytes(*b"CFF2");
 
     let tags = font.get_available_font_tables()?;
     let mut tags = tags.iter().map(|tag| *tag).collect::<Vec<_>>();

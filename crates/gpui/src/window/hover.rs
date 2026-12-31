@@ -198,11 +198,14 @@ mod tests {
     enum HoverStyle {
         Element,
         Group,
+        OwnGroup,
     }
 
     /// White text on black, swapped while hovered. Paint decides the background. Layout decides
     /// the text color, which the underline takes.
     fn swatch(hover_style: HoverStyle, identified: bool) -> AnyElement {
+        let swap =
+            |style: crate::StyleRefinement| style.bg(crate::white()).text_color(crate::black());
         let swatch = div()
             .size_full()
             .bg(crate::black())
@@ -210,12 +213,9 @@ mod tests {
             .underline()
             .child("Text")
             .map(|swatch| match hover_style {
-                HoverStyle::Element => {
-                    swatch.hover(|style| style.bg(crate::white()).text_color(crate::black()))
-                }
-                HoverStyle::Group => swatch.group_hover("swatch", |style| {
-                    style.bg(crate::white()).text_color(crate::black())
-                }),
+                HoverStyle::Element => swatch.hover(swap),
+                HoverStyle::Group => swatch.group_hover("swatch", swap),
+                HoverStyle::OwnGroup => swatch.group("own").group_hover("own", swap),
             });
         div()
             .size_full()
@@ -235,12 +235,16 @@ mod tests {
         for (cached, hover_style, identified) in [
             (true, HoverStyle::Element, true),
             (true, HoverStyle::Group, true),
+            (true, HoverStyle::OwnGroup, true),
             (false, HoverStyle::Element, true),
             (false, HoverStyle::Group, true),
+            (false, HoverStyle::OwnGroup, true),
             (true, HoverStyle::Element, false),
             (true, HoverStyle::Group, false),
+            (true, HoverStyle::OwnGroup, false),
             (false, HoverStyle::Element, false),
             (false, HoverStyle::Group, false),
+            (false, HoverStyle::OwnGroup, false),
         ] {
             let case = format!("cached: {cached}, {hover_style:?}, identified: {identified}");
             let covered = Rc::new(Cell::new(false));

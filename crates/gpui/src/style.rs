@@ -691,13 +691,13 @@ impl Style {
                     (true, true) => return None,
                     // x visible, y hidden
                     (true, false) => Bounds::from_corners(
-                        point(min.x, bounds.origin.y),
-                        point(max.x, bounds.bottom_right().y),
+                        point(bounds.origin.x, min.y),
+                        point(bounds.bottom_right().x, max.y),
                     ),
                     // x hidden, y visible
                     (false, true) => Bounds::from_corners(
-                        point(bounds.origin.x, min.y),
-                        point(bounds.bottom_right().x, max.y),
+                        point(min.x, bounds.origin.y),
+                        point(max.x, bounds.bottom_right().y),
                     ),
                     // both hidden
                     (false, false) => Bounds::from_corners(min, max),
@@ -1690,5 +1690,52 @@ mod tests {
             ObjectFit::ScaleDown.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
         assert_eq!(result.size, size(px(100.), px(50.)));
         assert_eq!(result.origin, point(px(0.), px(25.)));
+    }
+
+    #[crate::test]
+    fn borders_inset_only_the_clipped_axis(cx: &mut crate::TestAppContext) {
+        use crate::{AvailableSpace, IntoElement as _, ParentElement as _, canvas, div};
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = cx.add_empty_window();
+        let mut child_mask = |style: fn(crate::Div) -> crate::Div| {
+            let mask = Rc::new(Cell::new(None));
+            let painted = mask.clone();
+            cx.draw(
+                Point::default(),
+                size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                move |_, _| {
+                    style(div())
+                        .size(px(100.))
+                        .border_t(px(1.))
+                        .border_r(px(2.))
+                        .border_b(px(3.))
+                        .border_l(px(4.))
+                        .border_color(red())
+                        .child(canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| painted.set(Some(window.content_mask().bounds)),
+                        ))
+                        .into_any_element()
+                },
+            );
+            mask.get().expect("the child should paint")
+        };
+        let corners = |left, top, right, bottom| {
+            Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)))
+        };
+
+        assert_eq!(
+            child_mask(|div| div.overflow_y_hidden()),
+            corners(0., 1., 100., 97.)
+        );
+        assert_eq!(
+            child_mask(|div| div.overflow_x_hidden()),
+            corners(4., 0., 98., 100.)
+        );
+        assert_eq!(
+            child_mask(|div| div.overflow_hidden()),
+            corners(4., 1., 98., 97.)
+        );
     }
 }

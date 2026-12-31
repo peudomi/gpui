@@ -2,13 +2,13 @@ use std::{borrow::Cow, fs};
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    AnyView, AnyWindowHandle, AppContext as _, Context, Entity, FontFallbacks, IntoElement,
-    ParentElement as _, Pixels, Point, Render, StyleRefinement, Styled as _, TestAppContext,
+    AnyView, AnyWindowHandle, AppContext as _, Context, Div, Entity, FontFallbacks, IntoElement,
+    ParentElement as _, Pixels, Point, Render, Size, StyleRefinement, Styled as _, TestAppContext,
     Window, div, px, size,
 };
 use image::RgbaImage;
 
-use crate::scene::{FrameContext, FrameName, Palette, SceneSpec, Variant};
+use crate::scene::{FrameContext, FrameName, Palette, ScaleFactor, SceneSpec, Variant};
 
 /// Noto Sans CJK SC, which is too large to keep in the repository. `fonts/fetch-cjk-font.sh`
 /// downloads it.
@@ -102,20 +102,55 @@ pub enum ViewCaching {
     Cached,
 }
 
-/// How [`SceneRenderer::render_with`] places a scene in its window.
+/// What makes the window draw a frame before it is captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Redraw {
+    /// The whole window is redrawn.
+    Forced,
+    /// Only what GPUI finds out of date is redrawn, as in an application. A change that should
+    /// have redrawn a view but didn't shows in the image.
+    WhenNeeded,
+}
+
+/// The window a scene is first drawn in. If it isn't already [`Self::AsCaptured`], it changes to
+/// that before the first frame is captured, while it's open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InitialWindow {
+    /// With the size, scale factor and rem size the frames are captured at.
+    AsCaptured,
+    /// Larger by this much.
+    Larger(Size<Pixels>),
+    /// At this scale factor.
+    AtScale(ScaleFactor),
+    /// With this rem size.
+    WithRemSize(Pixels),
+}
+
+/// How [`SceneRenderer::render_with`] draws a scene.
 #[derive(Clone, Copy, Debug)]
 pub struct RenderOptions {
     /// Where the scene's top left corner is, in logical pixels. The window grows by as much.
     pub offset: Point<Pixels>,
     /// Whether the scene is drawn as a cached view.
     pub caching: ViewCaching,
+    /// What makes the window draw each frame.
+    pub redraw: Redraw,
+    /// The window the scene is first drawn in.
+    pub initial_window: InitialWindow,
 }
+
+/// How many frames [`Redraw::WhenNeeded`] waits for a window to stop requesting more. Styles that
+/// depend on the finished layout, such as `hover`, need a few. Animations never stop requesting
+/// them.
+const MAX_SETTLING_FRAMES: usize = 8;
 
 impl Default for RenderOptions {
     fn default() -> Self {
         Self {
             offset: Point::default(),
             caching: ViewCaching::Uncached,
+            redraw: Redraw::Forced,
+            initial_window: InitialWindow::AsCaptured,
         }
     }
 }
@@ -143,17 +178,28 @@ impl SceneRenderer {
         self.render_with(scene, variant, RenderOptions::default())
     }
 
-    /// Renders every frame of `scene` in `variant`, placed in its window as `options` say.
+    /// Renders every frame of `scene` in `variant`, drawn as `options` say.
     pub fn render_with(
         &mut self,
         scene: &SceneSpec,
         variant: Variant,
         options: RenderOptions,
     ) -> Result<Vec<RenderedImage>> {
-        let RenderOptions { offset, caching } = options;
+        let RenderOptions {
+            offset,
+            caching,
+            redraw: _,
+            initial_window,
+        } = options;
         let palette = variant.backdrop.palette();
         let window_size = size(scene.size.width + offset.x, scene.size.height + offset.y);
-        let window = self.cx.open_headless_window(window_size, |window, cx| {
+        let initial_size = match initial_window {
+            InitialWindow::Larger(by) => window_size + by,
+            InitialWindow::AsCaptured
+            | InitialWindow::AtScale(_)
+            | InitialWindow::WithRemSize(_) => window_size,
+        };
+        let window = self.cx.open_headless_window(initial_size, |window, cx| {
             let view = scene.build(&palette, window, cx);
             cx.new(|_| Host {
                 view,
@@ -168,7 +214,9 @@ impl SceneRenderer {
         let window: AnyWindowHandle = window.into();
         let view = self.cx.read_entity(&host, |host, _| host.view.clone());
 
-        let images = self.capture_frames(scene, variant, window, &host, view);
+        let images = self
+            .open_as_captured(window, &host, window_size, variant.scale, initial_window)
+            .and_then(|()| self.capture_frames(scene, variant, options, window, &host, view));
         self.cx
             .update_window(window, |_, window, _| window.remove_window())?;
         self.cx.run_until_parked();
@@ -229,24 +277,72 @@ impl SceneRenderer {
         Ok(images)
     }
 
+    /// Draws `window` as `initial_window` says, then changes it to `window_size` and `scale`.
+    fn open_as_captured(
+        &mut self,
+        window: AnyWindowHandle,
+        host: &Entity<Host>,
+        window_size: Size<Pixels>,
+        scale: ScaleFactor,
+        initial_window: InitialWindow,
+    ) -> Result<()> {
+        let platform_window = self
+            .cx
+            .platform()
+            .window(window)
+            .context("the scene's window closed before setting its scale")?;
+        let initial_scale = match initial_window {
+            InitialWindow::AtScale(initial_scale) => initial_scale,
+            InitialWindow::AsCaptured
+            | InitialWindow::Larger(_)
+            | InitialWindow::WithRemSize(_) => scale,
+        };
+        platform_window.simulate_scale_factor_change(initial_scale.0);
+        match initial_window {
+            InitialWindow::AsCaptured => return self.settle(window),
+            InitialWindow::Larger(_) => {
+                self.settle(window)?;
+                platform_window.simulate_resize(window_size);
+            }
+            InitialWindow::AtScale(_) => {
+                self.settle(window)?;
+                platform_window.simulate_scale_factor_change(scale.0);
+            }
+            InitialWindow::WithRemSize(initial_rem_size) => {
+                let rem_size = self.cx.update_window(window, |_, window, _| {
+                    let rem_size = window.rem_size();
+                    window.set_rem_size(initial_rem_size);
+                    rem_size
+                })?;
+                self.settle(window)?;
+                self.cx.update_window(window, |_, window, cx| {
+                    window.set_rem_size(rem_size);
+                    // Setting the rem size doesn't draw, so the root has to.
+                    host.update(cx, |_, cx| cx.notify());
+                })?;
+            }
+        }
+        self.draw_when_needed();
+        Ok(())
+    }
+
     fn capture_frames(
         &mut self,
         scene: &SceneSpec,
         variant: Variant,
+        options: RenderOptions,
         window: AnyWindowHandle,
         host: &Entity<Host>,
         view: AnyView,
     ) -> Result<Vec<RenderedImage>> {
-        self.cx
-            .platform()
-            .window(window)
-            .context("the scene's window closed before setting its scale")?
-            .simulate_scale_factor_change(variant.scale.0);
-        self.settle(window)?;
-
+        let RenderOptions {
+            offset,
+            caching,
+            redraw,
+            initial_window: _,
+        } = options;
         let mut images = Vec::with_capacity(scene.frames.len());
         for frame in &scene.frames {
-            let offset = self.cx.read_entity(host, |host, _| host.offset);
             (frame.prepare)(&mut FrameContext::new(
                 &mut self.cx,
                 window,
@@ -254,10 +350,16 @@ impl SceneRenderer {
                 offset,
             ))
             .with_context(|| format!("preparing frame {} of {}", frame.name, scene.name))?;
-            self.draw(window)?;
-            if self.cx.read_entity(host, |host, _| host.caching) == ViewCaching::Cached {
-                self.cx.update(|cx| host.update(cx, |_, cx| cx.notify()));
-                self.draw_dirty(window)?;
+            match redraw {
+                Redraw::Forced => self.draw(window)?,
+                Redraw::WhenNeeded => self.draw_when_needed(),
+            }
+            match caching {
+                ViewCaching::Uncached => {}
+                ViewCaching::Cached => {
+                    self.cx.update(|cx| host.update(cx, |_, cx| cx.notify()));
+                    self.draw_dirty(window)?;
+                }
             }
             images.push(RenderedImage {
                 frame: frame.name,
@@ -291,6 +393,17 @@ impl SceneRenderer {
         Ok(())
     }
 
+    /// Delivers the frames that open windows request.
+    fn draw_when_needed(&mut self) {
+        self.cx.run_until_parked();
+        for _ in 0..MAX_SETTLING_FRAMES {
+            if !self.cx.run_frame() {
+                break;
+            }
+            self.cx.run_until_parked();
+        }
+    }
+
     /// Draws the window, reusing the paint of views that weren't notified.
     fn draw_dirty(&mut self, window: AnyWindowHandle) -> Result<()> {
         self.cx.update_window(window, |_, window, cx| {
@@ -319,15 +432,21 @@ impl Render for Host {
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
         };
-        let mut root = div();
-        root.text_style().font_fallbacks = Some(fallback_fonts(&[]));
-        root.size_full()
+        text_root(&self.palette)
+            .size_full()
             .pl(self.offset.x)
             .pt(self.offset.y)
             .bg(self.palette.background)
-            .text_color(self.palette.text)
-            .font_family(UI_FONT)
-            .text_size(px(13.))
             .child(view)
     }
+}
+
+/// An element whose text has the bundled UI font. Tooltips and drag previews need one of their
+/// own, since they don't inherit from the scene's elements.
+pub(crate) fn text_root(palette: &Palette) -> Div {
+    let mut root = div();
+    root.text_style().font_fallbacks = Some(fallback_fonts(&[]));
+    root.text_color(palette.text)
+        .font_family(UI_FONT)
+        .text_size(px(13.))
 }

@@ -15,10 +15,10 @@ use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
     ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
-    HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform,
+    HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, MenuRole, PathPromptOptions, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
-    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
-    WindowingRequest, popup::PopupNotSupportedError,
+    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
+    popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -53,7 +53,7 @@ use std::{
     rc::Rc,
     str,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -180,6 +180,45 @@ pub struct MacPlatform(Mutex<MacPlatformState>, MainThreadMarker);
 struct MenuActions {
     main: Vec<(Box<dyn Action>, bool)>,
     dock: Vec<(Box<dyn Action>, bool)>,
+}
+
+#[derive(Default)]
+struct SystemMenus {
+    window: Option<Retained<NSMenu>>,
+    services: Option<Retained<NSMenu>>,
+    legacy_window: Option<Retained<NSMenu>>,
+}
+
+impl SystemMenus {
+    fn record_top_level(&mut self, config: &Menu, menu: &Retained<NSMenu>) {
+        self.record_role(config.role, menu);
+        if config.name == "Window" {
+            self.legacy_window.get_or_insert_with(|| menu.clone());
+        }
+    }
+
+    fn record_role(&mut self, role: Option<MenuRole>, menu: &Retained<NSMenu>) {
+        let slot = match role {
+            Some(MenuRole::Window) => &mut self.window,
+            Some(MenuRole::Services) => &mut self.services,
+            None => return,
+        };
+        slot.get_or_insert_with(|| menu.clone());
+    }
+
+    fn install(self, app: &NSApplication) {
+        // Remove the title fallback after one release.
+        let window = self.window.or_else(|| {
+            let menu = self.legacy_window?;
+            static WARN: Once = Once::new();
+            WARN.call_once(|| {
+                log::warn!("Selecting the Window menu by title is deprecated. Set .role(MenuRole::Window) instead.");
+            });
+            Some(menu)
+        });
+        app.setWindowsMenu(window.as_deref());
+        app.setServicesMenu(self.services.as_deref());
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -343,16 +382,21 @@ impl MacPlatform {
         delegate: *mut AnyObject,
         actions: &mut MenuActions,
         keymap: &Keymap,
-    ) -> Retained<NSMenu> {
+    ) -> (Retained<NSMenu>, SystemMenus) {
+        let mut system_menus = SystemMenus::default();
         unsafe {
             let application_menu = NSMenu::new(self.1);
             let _: () = msg_send![&application_menu, setDelegate: delegate];
+            // Automatic enabling can overwrite the `disabled` state of the menus in the bar.
+            application_menu.setAutoenablesItems(false);
 
             for menu_config in menus {
                 let menu = NSMenu::new(self.1);
                 let menu_title = NSString::from_str(&menu_config.name);
                 menu.setTitle(&menu_title);
                 let _: () = msg_send![&menu, setDelegate: delegate];
+
+                system_menus.record_top_level(menu_config, &menu);
 
                 for item_config in &menu_config.items {
                     menu.addItem(&self.create_menu_item(
@@ -361,21 +405,18 @@ impl MacPlatform {
                         actions,
                         MenuSurface::Main,
                         keymap,
+                        Some(&mut system_menus),
                     ));
                 }
 
                 let menu_item = NSMenuItem::new(self.1);
                 menu_item.setTitle(&menu_title);
                 menu_item.setSubmenu(Some(&menu));
+                menu_item.setEnabled(!menu_config.disabled);
                 application_menu.addItem(&menu_item);
-
-                if menu_config.name == "Window" {
-                    let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-                    let _: () = msg_send![app, setWindowsMenu: &*menu];
-                }
             }
 
-            application_menu
+            (application_menu, system_menus)
         }
     }
 
@@ -396,6 +437,7 @@ impl MacPlatform {
                     actions,
                     MenuSurface::Dock,
                     keymap,
+                    None,
                 ));
             }
 
@@ -410,6 +452,7 @@ impl MacPlatform {
         actions: &mut MenuActions,
         surface: MenuSurface,
         keymap: &Keymap,
+        mut system_menus: Option<&mut SystemMenus>,
     ) -> Retained<NSMenuItem> {
         unsafe {
             match item {
@@ -462,35 +505,46 @@ impl MacPlatform {
                     name,
                     items,
                     disabled,
+                    role,
                 }) => {
                     let item = NSMenuItem::new(self.1);
                     let submenu = NSMenu::new(self.1);
+                    if let Some(menus) = &mut system_menus {
+                        menus.record_role(*role, &submenu);
+                    }
                     let _: () = msg_send![&submenu, setDelegate: delegate];
                     for item in items {
-                        submenu.addItem(
-                            &self.create_menu_item(item, delegate, actions, surface, keymap),
-                        );
+                        submenu.addItem(&self.create_menu_item(
+                            item,
+                            delegate,
+                            actions,
+                            surface,
+                            keymap,
+                            system_menus.as_deref_mut(),
+                        ));
                     }
                     item.setSubmenu(Some(&submenu));
                     item.setEnabled(!disabled);
                     item.setTitle(&NSString::from_str(name));
                     item
                 }
-                MenuItem::SystemMenu(OsMenu { name, menu_type }) => {
-                    let item = NSMenuItem::new(self.1);
-                    let submenu = NSMenu::new(self.1);
-                    let _: () = msg_send![&submenu, setDelegate: delegate];
-                    item.setSubmenu(Some(&submenu));
-                    item.setTitle(&NSString::from_str(name));
-
-                    match menu_type {
-                        SystemMenuType::Services => {
-                            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-                            let _: () = msg_send![app, setServicesMenu: &*item];
-                        }
-                    }
-
-                    item
+                #[expect(
+                    deprecated,
+                    reason = "Support the previous Services API for one release"
+                )]
+                MenuItem::SystemMenu(gpui::OsMenu { name, menu_type }) => {
+                    let role = match menu_type {
+                        gpui::SystemMenuType::Services => MenuRole::Services,
+                    };
+                    let submenu = MenuItem::submenu(Menu::new(name.clone()).role(role));
+                    self.create_menu_item(
+                        &submenu,
+                        delegate,
+                        actions,
+                        surface,
+                        keymap,
+                        system_menus,
+                    )
                 }
             }
         }
@@ -1223,16 +1277,19 @@ impl Platform for MacPlatform {
     }
 
     fn install_menus(&self, menus: &[Menu], keymap: &Keymap) {
-        unsafe {
-            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-            let mut state = self.0.lock();
-            let actions = &mut state.menu_actions;
-            actions.replace(MenuSurface::Main);
-            let delegate: *mut AnyObject = msg_send![app, delegate];
-            let menu = self.create_menu_bar(menus, delegate, actions, keymap);
-            drop(state);
-            let _: () = msg_send![app, setMainMenu: &*menu];
-        }
+        let app = NSApplication::sharedApplication(self.1);
+        let mut state = self.0.lock();
+        let actions = &mut state.menu_actions;
+        actions.replace(MenuSurface::Main);
+        // SAFETY: The application delegate and menus are used on the AppKit main thread.
+        let (menu, system_menus) = unsafe {
+            let delegate: *mut AnyObject = msg_send![&app, delegate];
+            self.create_menu_bar(menus, delegate, actions, keymap)
+        };
+        drop(state);
+        // AppKit looks up the Window menu when installing Enter Full Screen.
+        system_menus.install(&app);
+        app.setMainMenu(Some(&menu));
     }
 
     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap) {

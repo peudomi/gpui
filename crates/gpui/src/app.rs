@@ -73,13 +73,14 @@ use crate::{
     Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
     AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
     ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
-    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
-    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle,
-    Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
+    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext,
+    KeySequencePrecedence, Keymap, Keystroke, LayoutId, Menu, MenuItem, MissingGlyph,
+    PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton, PromptHandle, PromptLevel,
+    Render, RenderImage, RenderablePromptHandle, Reservation, SharedString, Subscription,
+    SvgRenderer, SystemNotification, SystemNotificationResponse, Task, TextRenderingMode,
+    TextSystem, ThermalState, WeakFocusHandle, Window, WindowAppearance, WindowButtonLayout,
+    WindowHandle, WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
@@ -3002,6 +3003,15 @@ impl App {
         self.pending_effects.push_back(Effect::RefreshWindows);
     }
 
+    /// Sets how the app decides whether to wait for a longer key binding when the keystrokes so
+    /// far also match a shorter one. Clearing the key bindings keeps this setting.
+    pub fn set_key_sequence_precedence(&mut self, precedence: KeySequencePrecedence) {
+        self.keymap
+            .borrow_mut()
+            .set_key_sequence_precedence(precedence);
+        self.pending_effects.push_back(Effect::RefreshWindows);
+    }
+
     /// Get all key bindings in the app.
     pub fn key_bindings(&self) -> Rc<RefCell<Keymap>> {
         self.keymap.clone()
@@ -4198,6 +4208,25 @@ mod test {
         assert_eq!(render_count.get(), render_count_before_refresh);
         cx.run_frame();
         assert_eq!(render_count.get(), render_count_before_refresh + 1);
+    }
+
+    #[gpui::test]
+    fn setting_key_sequence_precedence_refreshes_windows(cx: &mut TestAppContext) {
+        let render_count = Rc::new(Cell::new(0));
+        cx.add_window({
+            let render_count = render_count.clone();
+            move |_, _| RenderCounter(render_count)
+        });
+        cx.run_frame();
+        cx.run_frame();
+        let render_count_before_change = render_count.get();
+
+        // Shown shortcuts depend on it.
+        cx.update(|cx| {
+            cx.set_key_sequence_precedence(crate::KeySequencePrecedence::DeepestThenLatest)
+        });
+        cx.run_frame();
+        assert_eq!(render_count.get(), render_count_before_change + 1);
     }
 
     #[gpui::test]

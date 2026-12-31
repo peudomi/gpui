@@ -382,7 +382,8 @@ impl TimedTransformation {
     /// wins. Values that are not finite and positive are ignored.
     pub fn with_max_fps(mut self, max_fps: f32) -> Self {
         if max_fps.is_finite() && max_fps > 0.0 {
-            self.min_frame_interval = Some(Duration::from_secs_f64(1.0 / max_fps as f64));
+            let interval = Duration::try_from_secs_f64(1.0 / max_fps as f64);
+            self.min_frame_interval = Some(interval.unwrap_or(Duration::MAX));
         }
         self
     }

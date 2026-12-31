@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{collections::hash_map::Entry, fmt::Debug};
 
 use gpui_util::collections::FxHashMap;
 
@@ -7,13 +7,14 @@ use crate::{FocusHandle, FocusId};
 /// Represents a collection of focus handles using the tab-index APIs.
 ///
 /// Every focusable element is inserted on every frame, while the tab order is only needed
-/// when the user moves focus with tab. So insertion just appends the node, and the nodes
-/// are sorted in place the first time the order is needed after an insertion.
+/// when the user moves focus with tab. Each focus handle keeps one canonical node in `nodes`
+/// updated to its most recent insertion, and `nodes` is sorted in place the first time the
+/// order is needed after an insertion.
 #[derive(Debug, Default)]
 pub(super) struct TabStopMap {
     current_path: TabStopPath,
     insertion_history: Vec<TabStopOperation>,
-    /// Index into `nodes` of each focus handle's most recent insertion.
+    /// Index into `nodes` of each focus handle's canonical node.
     by_id: FxHashMap<FocusId, usize>,
     nodes: Vec<TabStopNode>,
     sorted: bool,
@@ -46,7 +47,7 @@ struct TabStopNode {
     /// The final node in the list is a leaf node corresponding to an actual focus handle,
     /// all other nodes are group nodes
     path: TabStopPath,
-    /// index into the backing array of nodes. Corresponds to insertion order
+    /// Index into `insertion_history` for this focus handle's most recent insertion.
     node_insertion_index: usize,
 
     /// Whether this node is a tab stop
@@ -81,15 +82,30 @@ impl PartialOrd for TabStopNode {
 
 impl TabStopMap {
     pub(super) fn insert(&mut self, focus_handle: FocusHandle) {
-        let mut path = self.current_path.clone();
-        path.0.push(focus_handle.tab_index);
-        self.by_id.insert(focus_handle.id, self.nodes.len());
+        let node_insertion_index = self.insertion_history.len();
+        let tab_index = focus_handle.tab_index;
+        let tab_stop = focus_handle.tab_stop;
+        match self.by_id.entry(focus_handle.id) {
+            Entry::Occupied(entry) => {
+                let node = &mut self.nodes[*entry.get()];
+                node.path.0.clear();
+                node.path.0.extend_from_slice(&self.current_path.0);
+                node.path.0.push(tab_index);
+                node.node_insertion_index = node_insertion_index;
+                node.tab_stop = tab_stop;
+            }
+            Entry::Vacant(entry) => {
+                let mut path = self.current_path.clone();
+                path.0.push(tab_index);
+                entry.insert(self.nodes.len());
+                self.nodes.push(TabStopNode {
+                    node_insertion_index,
+                    tab_stop,
+                    path,
+                });
+            }
+        }
         self.sorted = false;
-        self.nodes.push(TabStopNode {
-            node_insertion_index: self.insertion_history.len(),
-            tab_stop: focus_handle.tab_stop,
-            path,
-        });
         self.insertion_history
             .push(TabStopOperation::Insert(focus_handle));
     }
@@ -154,10 +170,11 @@ impl TabStopMap {
             else {
                 continue;
             };
-            let latest = self.by_id.entry(focus_handle.id).or_insert(position);
-            if self.nodes[*latest].node_insertion_index < node.node_insertion_index {
-                *latest = position;
-            }
+            let previous = self.by_id.insert(focus_handle.id, position);
+            debug_assert!(
+                previous.is_none(),
+                "TabStopMap should contain at most one node per FocusId"
+            );
         }
         self.sorted = true;
     }
@@ -171,10 +188,7 @@ impl TabStopMap {
     }
 
     pub(super) fn tab_stop_count(&self) -> usize {
-        self.by_id
-            .values()
-            .filter(|index| self.nodes.get(**index).is_some_and(|node| node.tab_stop))
-            .count()
+        self.nodes.iter().filter(|node| node.tab_stop).count()
     }
 
     fn focus_handle_for_order(&self, order: &TabStopNode) -> Option<FocusHandle> {
@@ -541,5 +555,223 @@ mod tests {
             .tab_stop(3, 0)
             .tab_stop(4, 1)
             .assert();
+    }
+
+    fn assert_tab_cycle(tab_map: &mut TabStopMap, expected: &[FocusId]) {
+        assert_eq!(tab_map.tab_stop_count(), expected.len());
+        assert_eq!(
+            tab_map.next(None).map(|handle| handle.id),
+            expected.first().copied()
+        );
+        assert_eq!(
+            tab_map.prev(None).map(|handle| handle.id),
+            expected.last().copied()
+        );
+
+        let mut forward = Vec::with_capacity(expected.len());
+        let mut current = None;
+        for _ in 0..expected.len() {
+            let handle = tab_map.next(current.as_ref()).unwrap();
+            current = Some(handle.id);
+            forward.push(handle.id);
+        }
+        assert_eq!(forward, expected);
+        assert_eq!(
+            tab_map.next(forward.last()).map(|handle| handle.id),
+            expected.first().copied()
+        );
+
+        let mut backward = Vec::with_capacity(expected.len());
+        let mut current = None;
+        for _ in 0..expected.len() {
+            let handle = tab_map.prev(current.as_ref()).unwrap();
+            current = Some(handle.id);
+            backward.push(handle.id);
+        }
+        let expected_reversed = expected.iter().rev().copied().collect::<Vec<_>>();
+        assert_eq!(backward, expected_reversed);
+        assert_eq!(
+            tab_map.prev(backward.last()).map(|handle| handle.id),
+            expected.last().copied()
+        );
+    }
+
+    #[test]
+    fn test_duplicate_focus_handle_escapes_in_both_directions() {
+        let focus_map = FocusRegistry::default();
+        let mut tab_map = TabStopMap::default();
+
+        let before = focus_map.allocate().tab_stop(true).tab_index(0);
+        let shared = focus_map.allocate().tab_stop(true).tab_index(0);
+        let after = focus_map.allocate().tab_stop(true).tab_index(0);
+        let (before_id, shared_id, after_id) = (before.id, shared.id, after.id);
+
+        tab_map.insert(before);
+        tab_map.insert(shared.clone());
+        tab_map.insert(shared.clone());
+        tab_map.insert(shared);
+        tab_map.insert(after);
+
+        assert_tab_cycle(&mut tab_map, &[before_id, shared_id, after_id]);
+        assert_eq!(
+            tab_map.next(Some(&shared_id)).map(|handle| handle.id),
+            Some(after_id)
+        );
+        assert_eq!(
+            tab_map.prev(Some(&shared_id)).map(|handle| handle.id),
+            Some(before_id)
+        );
+    }
+
+    #[test]
+    fn test_duplicate_focus_handle_uses_most_recent_insertion_order() {
+        let focus_map = FocusRegistry::default();
+        let mut tab_map = TabStopMap::default();
+
+        let shared = focus_map.allocate().tab_stop(true).tab_index(0);
+        let other = focus_map.allocate().tab_stop(true).tab_index(0);
+        let (shared_id, other_id) = (shared.id, other.id);
+
+        tab_map.insert(shared.clone());
+        tab_map.insert(other);
+        tab_map.insert(shared);
+
+        assert_tab_cycle(&mut tab_map, &[other_id, shared_id]);
+    }
+
+    #[test]
+    fn test_duplicate_focus_handle_uses_most_recent_flags_and_index() {
+        let focus_map = FocusRegistry::default();
+
+        // Lowering tab_index on a later registration moves the canonical node earlier
+        // and prevents forward navigation from revisiting the stale higher index.
+        let mut tab_map = TabStopMap::default();
+        let first = focus_map.allocate().tab_stop(true).tab_index(0);
+        let mid = focus_map.allocate().tab_stop(true).tab_index(2);
+        let last = focus_map.allocate().tab_stop(true).tab_index(4);
+        let shared = focus_map.allocate().tab_stop(true).tab_index(3);
+        let (first_id, mid_id, last_id, shared_id) = (first.id, mid.id, last.id, shared.id);
+
+        tab_map.insert(first);
+        tab_map.insert(shared.clone());
+        tab_map.insert(mid);
+        tab_map.insert(shared.tab_index(1));
+        tab_map.insert(last);
+
+        assert_tab_cycle(&mut tab_map, &[first_id, shared_id, mid_id, last_id]);
+
+        // Disabling tab_stop on a later registration removes the handle from tab cycling
+        // while keeping its latest position for navigating away from it.
+        let mut tab_map = TabStopMap::default();
+        let before = focus_map.allocate().tab_stop(true).tab_index(0);
+        let after = focus_map.allocate().tab_stop(true).tab_index(2);
+        let disabled = focus_map.allocate().tab_stop(true).tab_index(1);
+        let (before_id, after_id, disabled_id) = (before.id, after.id, disabled.id);
+
+        tab_map.insert(before);
+        tab_map.insert(disabled.clone());
+        tab_map.insert(after);
+        tab_map.insert(disabled.tab_stop(false));
+
+        assert_tab_cycle(&mut tab_map, &[before_id, after_id]);
+        assert_eq!(
+            tab_map.next(Some(&disabled_id)).map(|handle| handle.id),
+            Some(after_id)
+        );
+        assert_eq!(
+            tab_map.prev(Some(&disabled_id)).map(|handle| handle.id),
+            Some(before_id)
+        );
+
+        // Enabling tab_stop on a later registration places the handle at its latest tab_index.
+        let mut tab_map = TabStopMap::default();
+        let a = focus_map.allocate().tab_stop(true).tab_index(0);
+        let b = focus_map.allocate().tab_stop(true).tab_index(1);
+        let enabled = focus_map.allocate().tab_stop(false).tab_index(0);
+        let (a_id, b_id, enabled_id) = (a.id, b.id, enabled.id);
+
+        tab_map.insert(a);
+        tab_map.insert(enabled.clone());
+        tab_map.insert(b);
+        tab_map.insert(enabled.tab_index(2).tab_stop(true));
+
+        assert_tab_cycle(&mut tab_map, &[a_id, b_id, enabled_id]);
+    }
+
+    #[test]
+    fn test_duplicate_focus_handle_uses_most_recent_group_position() {
+        let focus_map = FocusRegistry::default();
+        let mut tab_map = TabStopMap::default();
+
+        let group0 = focus_map.allocate().tab_stop(true).tab_index(0);
+        let group1 = focus_map.allocate().tab_stop(true).tab_index(0);
+        let group2 = focus_map.allocate().tab_stop(true).tab_index(1);
+        let moved_later = focus_map.allocate().tab_stop(true).tab_index(0);
+        let moved_earlier = focus_map.allocate().tab_stop(true).tab_index(1);
+        let (group0_id, group1_id, group2_id, moved_later_id, moved_earlier_id) = (
+            group0.id,
+            group1.id,
+            group2.id,
+            moved_later.id,
+            moved_earlier.id,
+        );
+
+        tab_map.begin_group(0);
+        tab_map.insert(group0);
+        tab_map.insert(moved_later.clone());
+        tab_map.end_group();
+
+        tab_map.begin_group(1);
+        tab_map.insert(group1);
+        tab_map.end_group();
+
+        tab_map.begin_group(2);
+        tab_map.insert(moved_earlier.clone());
+        tab_map.insert(moved_later);
+        tab_map.insert(group2);
+        tab_map.end_group();
+
+        // Re-registering into an earlier group moves the canonical node into that group.
+        tab_map.begin_group(0);
+        tab_map.insert(moved_earlier);
+        tab_map.end_group();
+
+        assert_tab_cycle(
+            &mut tab_map,
+            &[
+                group0_id,
+                moved_earlier_id,
+                group1_id,
+                moved_later_id,
+                group2_id,
+            ],
+        );
+    }
+
+    #[test]
+    fn test_duplicate_focus_handle_insert_after_sorting() {
+        let focus_map = FocusRegistry::default();
+        let mut tab_map = TabStopMap::default();
+
+        let third = focus_map.allocate().tab_stop(true).tab_index(2);
+        let second = focus_map.allocate().tab_stop(true).tab_index(1);
+        let first = focus_map.allocate().tab_stop(true).tab_index(0);
+        let (first_id, second_id, third_id) = (first.id, second.id, third.id);
+
+        tab_map.insert(third.clone());
+        tab_map.insert(second.clone());
+        tab_map.insert(first);
+
+        // Sort nodes so `by_id` indices change from initial insertion order.
+        assert_tab_cycle(&mut tab_map, &[first_id, second_id, third_id]);
+
+        // Re-inserting an existing handle after sorting must update its sorted canonical node
+        // rather than duplicating it or indexing its pre-sort slot.
+        tab_map.insert(third.tab_index(-1));
+        assert_tab_cycle(&mut tab_map, &[third_id, first_id, second_id]);
+
+        // Re-inserting again with the same tab_index after another sort must still escape.
+        tab_map.insert(second);
+        assert_tab_cycle(&mut tab_map, &[third_id, first_id, second_id]);
     }
 }

@@ -475,12 +475,16 @@ impl Interactivity {
 
     /// Bind the given callback to pinch gesture events during the bubble phase.
     ///
+    /// Keyboard input suppresses hover until the pointer moves, but doesn't suppress this callback.
+    ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
     pub fn on_pinch(&mut self, listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static) {
         self.mouse_listeners
             .push(ElementMouseListener::new::<PinchEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         (listener)(event, window, cx);
                     }
                 },
@@ -3352,6 +3356,22 @@ impl Interactivity {
         })
     }
 
+    /// The hitbox of the group that a style of this element names. `hitbox` is this element's own.
+    fn group_hitbox(
+        &self,
+        group: &SharedString,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<GroupHitbox> {
+        // The group stack still contains only ancestors when we resolve our own style.
+        if self.group.as_ref() == Some(group) {
+            hitbox.map(|hitbox| GroupHitbox::Static(hitbox.id))
+        } else {
+            GroupHitboxes::get(group, window, cx)
+        }
+    }
+
     /// Resolve styling using the state already checked out by the drawing phase.
     fn compute_style_internal(
         &self,
@@ -3386,12 +3406,12 @@ impl Interactivity {
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
             let laid_out = element_state.and_then(|state| state.laid_out_group_hover.as_ref());
-            let is_group_hovered =
-                if let Some(group_hitbox) = GroupHitboxes::get(&group_hover.group, window, cx) {
-                    window.paint_hover_style(group_hitbox, &group_hover.style, laid_out, cx)
-                } else {
-                    laid_out.is_some_and(|laid_out| laid_out.get().is_hovered())
-                };
+            let group_hitbox = self.group_hitbox(&group_hover.group, hitbox, window, cx);
+            let is_group_hovered = if let Some(group_hitbox) = group_hitbox {
+                window.paint_hover_style(group_hitbox, &group_hover.style, laid_out, cx)
+            } else {
+                laid_out.is_some_and(|laid_out| laid_out.get().is_hovered())
+            };
             if is_group_hovered {
                 style.refine(&group_hover.style);
             }
@@ -3422,7 +3442,7 @@ impl Interactivity {
                 }
                 for (state_type, group_drag_style) in &drag.group_drag_over_styles {
                     if let Some(group_hitbox_id) =
-                        GroupHitboxes::get(&group_drag_style.group, window, cx)
+                        self.group_hitbox(&group_drag_style.group, Some(hitbox), window, cx)
                         && *state_type == value.type_id()
                         && group_hitbox_id.is_hovered(window)
                     {
@@ -4734,6 +4754,78 @@ mod tests {
     }
 
     #[gpui::test]
+    fn on_pinch_fires_after_keyboard_input_and_respects_occlusion(cx: &mut TestAppContext) {
+        struct PinchView {
+            deltas: Rc<RefCell<Vec<f32>>>,
+        }
+
+        impl Render for PinchView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let deltas = self.deltas.clone();
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .on_pinch(move |event, _, _| {
+                        deltas.borrow_mut().push(event.delta);
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(50.))
+                            .top_0()
+                            .size(px(50.))
+                            .occlude(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(50.))
+                            .top(px(50.))
+                            .size(px(50.))
+                            .block_mouse_except_scroll(),
+                    )
+            }
+        }
+
+        let deltas = Rc::new(RefCell::new(Vec::new()));
+        let window = AnyWindowHandle::from(cx.add_window({
+            let deltas = deltas.clone();
+            move |_, _| PinchView { deltas }
+        }));
+
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx);
+        })
+        .unwrap();
+
+        // Switch input modality to keyboard before pinching without moving the mouse.
+        key_down(cx, window, "a");
+
+        let pinch_at = |position: Point<Pixels>, delta: f32| {
+            PinchEvent {
+                position,
+                delta,
+                modifiers: Modifiers::default(),
+                phase: TouchPhase::Moved,
+            }
+            .to_platform_input()
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(pinch_at(point(px(20.), px(20.)), 0.25), cx);
+            window.dispatch_event(pinch_at(point(px(75.), px(20.)), 0.5), cx);
+            window.dispatch_event(pinch_at(point(px(75.), px(75.)), 0.75), cx);
+        })
+        .unwrap();
+
+        assert_eq!(*deltas.borrow(), [0.25]);
+    }
+
+    #[gpui::test]
     fn touch_gestures_do_not_leave_hover_listeners_hovered(cx: &mut TestAppContext) {
         // Away from the origin, where the simulated mouse starts.
         const ON_TARGET: Point<Pixels> = point(px(50.), px(10.));
@@ -5209,6 +5301,58 @@ mod tests {
 
         cx.simulate_mouse_move(point(px(200.), px(200.)), left, Modifiers::none());
         assert!(paints(cx, crate::red()) && !paints(cx, crate::blue()));
+    }
+
+    #[gpui::test]
+    fn group_drag_over_applies_to_the_element_that_defines_the_group(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    // The styled element's own group hides this one of the same name.
+                    .child(
+                        div().size(px(100.)).group("target").child(
+                            div()
+                                .size(px(50.))
+                                .bg(crate::red())
+                                .group("target")
+                                .group_drag_over::<DraggedItem>("target", |style| {
+                                    style.bg(crate::blue())
+                                }),
+                        ),
+                    )
+            }
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
+        let left = crate::MouseButton::Left;
+        cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+        for (position, color) in [
+            (point(px(200.), px(200.)), crate::red()),
+            (point(px(80.), px(100.)), crate::red()),
+            (point(px(25.), px(45.)), crate::blue()),
+            (point(px(200.), px(200.)), crate::red()),
+        ] {
+            cx.simulate_mouse_move(position, left, Modifiers::none());
+            cx.update(|window, cx| {
+                assert!(cx.has_active_drag());
+                window.refresh();
+                window.draw(cx);
+                let quads = window.painted_quads();
+                assert_eq!(quads.len(), 1);
+                assert_eq!(quads[0].background, color.into(), "at {position:?}");
+            });
+        }
     }
 
     #[gpui::test]
@@ -6419,6 +6563,60 @@ mod tests {
             window.focus_next(cx);
             assert_eq!(window.focused(cx).as_ref(), Some(&second));
         });
+    }
+
+    #[gpui::test]
+    fn tab_navigation_leaves_a_handle_tracked_by_nested_elements(cx: &mut TestAppContext) {
+        struct SharedHandle {
+            shared: FocusHandle,
+            other: FocusHandle,
+            inner_index: isize,
+            inner_is_stop: bool,
+        }
+
+        impl Render for SharedHandle {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                // Clones of a handle share its settings, so configure it separately for
+                // each element, right before the element tracks it.
+                let container = div().track_focus(&self.shared.clone().tab_index(0).tab_stop(true));
+                let inner = div().track_focus(
+                    &self
+                        .shared
+                        .clone()
+                        .tab_index(self.inner_index)
+                        .tab_stop(self.inner_is_stop),
+                );
+                container.child(div().track_focus(&self.other)).child(inner)
+            }
+        }
+
+        for (inner_index, inner_is_stop) in [(0, true), (2, true), (0, false), (2, false)] {
+            let (view, mut cx) = cx.add_window_view(|_, cx| SharedHandle {
+                shared: cx.focus_handle(),
+                other: cx.focus_handle().tab_index(1).tab_stop(true),
+                inner_index,
+                inner_is_stop,
+            });
+
+            cx.update(|window, cx| {
+                let (shared, other) =
+                    view.read_with(cx, |view, _| (view.shared.clone(), view.other.clone()));
+                window.draw(cx);
+
+                for navigate in [Window::focus_next, Window::focus_prev] {
+                    window.focus(&shared, cx);
+                    navigate(window, cx);
+                    assert!(other.is_focused(window), "{inner_index} {inner_is_stop}");
+
+                    navigate(window, cx);
+                    assert_eq!(
+                        shared.is_focused(window),
+                        inner_is_stop,
+                        "{inner_index} {inner_is_stop}"
+                    );
+                }
+            });
+        }
     }
 
     #[gpui::test]

@@ -173,6 +173,8 @@ impl MissingGlyph {
 /// Accepts missing glyphs detected by a platform text system.
 pub trait MissingGlyphSink: Send + Sync {
     /// Reports grapheme clusters that exhausted font fallback.
+    ///
+    /// Text systems call this without holding their locks, so it may call back into them.
     fn report(&self, missing_glyphs: Vec<MissingGlyph>);
 }
 
@@ -454,31 +456,42 @@ impl TextSystem {
         self.platform_text_system.as_ref()
     }
 
-    /// Try the requested families in order before using the system fallback stack.
+    /// Try the requested families in order before using the system fallback stack,
+    /// skipping faces that `is_usable` rejects.
     pub(crate) fn resolve_font_stack(
         &self,
         mut font: Font,
-        mut families: impl Iterator<Item = SharedString>,
+        families: &[SharedString],
+        is_usable: impl Fn(FontId) -> bool,
     ) -> Option<FontId> {
-        let mut ids = self.fonts.upgradable_read();
-        let default_family = font.family.clone();
-        while let Some(family) = families.next() {
-            font.family = family;
-            let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) else {
+        // Release the lock after each lookup, as `is_usable` may load a font file.
+        let resolve = |font: &Font| {
+            let resolution = self.lookup_font(&mut self.fonts.upgradable_read(), font);
+            match resolution {
+                CachedFont::Direct(id) => Some(id),
+                CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+            }
+        };
+        for (index, family) in families.iter().enumerate() {
+            let mut font = Font {
+                family: family.clone(),
+                ..font.clone()
+            };
+            let Some(mut id) = resolve(&font) else {
                 continue;
             };
-            let fallbacks = families
-                .map(|family| family.to_string())
-                .collect::<Vec<_>>();
+            let fallbacks = &families[index + 1..];
             if !fallbacks.is_empty() {
-                font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
-                if let CachedFont::Direct(id) = self.lookup_font(&mut ids, &font) {
-                    return Some(id);
-                }
+                font.fallbacks = Some(FontFallbacks::from_fonts(
+                    fallbacks.iter().map(|family| family.to_string()).collect(),
+                ));
+                id = resolve(&font).unwrap_or(id);
             }
-            return Some(id);
+            if is_usable(id) {
+                return Some(id);
+            }
         }
-        std::iter::once(default_family)
+        std::iter::once(font.family.clone())
             .chain(
                 self.fallback_font_stack
                     .iter()
@@ -486,10 +499,7 @@ impl TextSystem {
             )
             .find_map(|family| {
                 font.family = family;
-                match self.lookup_font(&mut ids, &font) {
-                    CachedFont::Direct(id) => Some(id),
-                    CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
-                }
+                resolve(&font).filter(|id| is_usable(*id))
             })
     }
 

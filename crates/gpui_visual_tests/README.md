@@ -102,6 +102,16 @@ tests are slow, so only the daily Visual workflow runs them in CI:
 - A scene drawn as a cached view, reusing its paint from the frame before, looks the same as
   one painted anew.
 - Filling the sprite atlas with large images between two renders of a scene doesn't change it.
+- A frame that GPUI draws only because something changed looks the same as one it was forced to
+  redraw. The other tests and the catalog force a redraw, which hides views that should have
+  redrawn but didn't.
+- A window that is resized, or whose scale factor or rem size changes, while it's open looks the
+  same as one opened that way.
+- A style that input triggers, such as `hover` or `group_drag_over`, looks the same as its
+  refinements applied directly to the element, and changes nothing before and after. The
+  elements for this are in `src/scenes/style_cases.rs`, not in the catalog.
+- Small quads, which GPUI paints whole instead of splitting off their interior, keep the width of
+  asymmetric borders, their rounded corners, and whatever is under a transparent interior.
 
 On a failure, the images and a difference image are written under `target/tmp/visual_invariants`.
 
@@ -141,4 +151,5 @@ shapes, which blend the same way on both, and keep it for text, whose contrast d
 color. Use only the bundled fonts, images generated or decoded from bytes in the crate, and no network or
 system resources, so that every machine renders the scene alike. Give the scene several
 `Frame`s to capture interaction states or animation steps, driven by real input events and the
-test scheduler's clock.
+test scheduler's clock. Tooltips and drag previews don't inherit the scene's font, so start them
+with `text_root`.

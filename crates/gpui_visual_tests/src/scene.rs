@@ -3,8 +3,8 @@ use std::{fmt, time::Duration};
 use anyhow::Result;
 use gpui::{
     AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, Hsla, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, Size,
-    TestAppContext, Window, rgb,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    ScrollDelta, ScrollEvent, Size, TestAppContext, Window, rgb,
 };
 
 /// Every scale factor a scene can render at. 1.25 and 1.5 are common on Windows, and the
@@ -331,6 +331,25 @@ impl FrameContext<'_> {
             position: position + self.offset,
             pressed_button: None,
             modifiers: Modifiers::default(),
+        }))
+    }
+
+    /// Moves the mouse to `position` with the left button held, after [`Self::mouse_down`].
+    pub fn drag_mouse(&mut self, position: Point<Pixels>) -> Result<()> {
+        self.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
+            position: position + self.offset,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        }))
+    }
+
+    /// Scrolls what is at `position` by `delta`. A negative `y` moves the content up. The mouse
+    /// stays where it is, so move it to `position` first, as a real pointer would be.
+    pub fn scroll(&mut self, position: Point<Pixels>, delta: Point<Pixels>) -> Result<()> {
+        self.dispatch(PlatformInput::Scroll(ScrollEvent {
+            position: position + self.offset,
+            delta: ScrollDelta::Pixels(delta),
+            ..ScrollEvent::default()
         }))
     }
 
