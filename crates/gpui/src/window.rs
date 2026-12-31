@@ -1355,7 +1355,10 @@ impl FramePacer {
         if let Some(interval) = minimum_interval
             && let Some(last_frame) = self.last_frame
         {
-            let deadline = last_frame + interval;
+            // An interval too long for the clock never ends.
+            let Some(deadline) = last_frame.checked_add(interval) else {
+                return true;
+            };
             if now + FRAME_INTERVAL_TOLERANCE < deadline {
                 return true;
             }
@@ -2988,8 +2991,10 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
-        let entity = self.current_view();
-        self.on_next_frame(move |_, cx| cx.notify(entity));
+        match self.rendered_entity_stack.last().copied() {
+            Some(entity) => self.on_next_frame(move |_, cx| cx.notify(entity)),
+            None => self.on_next_frame(|window, _| window.refresh()),
+        }
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -3789,7 +3794,9 @@ impl Window {
     pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {
         let node_id =
             self.focus_node_id_in_rendered_frame(self.focused(cx).map(|handle| handle.id));
-        self.is_action_available_on_node(action, node_id, cx)
+        self.rendered_frame
+            .dispatch_tree
+            .is_action_available(action, node_id, cx)
     }
 
     /// Determine whether the given action is available along the dispatch path to the given
@@ -3801,22 +3808,10 @@ impl Window {
         focus_handle: &FocusHandle,
         cx: &App,
     ) -> bool {
-        self.rendered_frame
-            .dispatch_tree
+        let dispatch_tree = &self.rendered_frame.dispatch_tree;
+        dispatch_tree
             .focusable_node_id(focus_handle.id)
-            .is_some_and(|node_id| self.is_action_available_on_node(action, Some(node_id), cx))
-    }
-
-    fn is_action_available_on_node(
-        &self,
-        action: &dyn Action,
-        node_id: Option<DispatchNodeId>,
-        cx: &App,
-    ) -> bool {
-        self.rendered_frame
-            .dispatch_tree
-            .is_action_available(action, node_id)
-            || cx.has_global_action_listener(action)
+            .is_some_and(|node_id| dispatch_tree.is_action_available(action, Some(node_id), cx))
     }
 
     /// The position of the mouse relative to the window.
@@ -5368,6 +5363,34 @@ impl Window {
             return;
         }
 
+        // Splitting adds up to four primitives. It avoids shading the interior
+        // as a shaped quad, or the entire quad when the strips are plain too.
+        // Estimate that saving in square device pixels.
+        const MIN_SPLIT_AREA: f32 = 1024.;
+        let saved = if plain_border {
+            outer_bounds.size
+        } else {
+            inner_bounds.size
+        };
+        // A transparent gradient can still contribute alpha through dithering.
+        // Leave its interior unpainted just as the split path does.
+        let can_shade_interior = has_background || quad.background.as_solid().is_some();
+
+        // The shader selects the border width by half. A border may reach
+        // the center but must not cross it. Include all four edges here
+        // because Bounds::contains excludes the right and bottom edges.
+        let center = outer_bounds.center();
+        if saved.width.0 * saved.height.0 < MIN_SPLIT_AREA
+            && can_shade_interior
+            && inner_bounds.left() <= center.x
+            && center.x <= inner_bounds.right()
+            && inner_bounds.top() <= center.y
+            && center.y <= inner_bounds.bottom()
+        {
+            self.rendered_frame.insert_primitive(quad);
+            return;
+        }
+
         if has_background {
             self.rendered_frame.insert_primitive(Quad {
                 content_mask: ContentMask {
@@ -6635,7 +6658,7 @@ impl Window {
     /// Return a key binding string for an action, to display in the UI. Uses the highest precedence
     /// binding for the action (last binding added to the keymap).
     pub fn keystroke_text_for(&self, action: &dyn Action, cx: &App) -> String {
-        self.highest_precedence_binding_for_action(action)
+        self.highest_precedence_binding_for_action(action, cx)
             .map(|binding| {
                 binding
                     .keystrokes()
@@ -7946,12 +7969,7 @@ impl Window {
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        dispatch_tree
-            .dispatch_path(node_id)
-            .iter()
-            .filter_map(move |&node_id| dispatch_tree.node(node_id).context.clone())
-            .collect()
+        self.rendered_frame.dispatch_tree.context_stack(node_id)
     }
 
     /// Returns all available actions for the focused element.
@@ -7964,18 +7982,30 @@ impl Window {
 
     /// Returns key bindings that invoke an action on the currently focused element. Bindings are
     /// returned in the order they were added. For display, the last binding should take precedence.
-    pub fn bindings_for_action(&self, action: &dyn Action) -> Vec<KeyBinding> {
+    ///
+    /// If a binding with higher precedence uses the same keystrokes, the binding is only included
+    /// if nothing on the focus path and no global handler handles the other binding's action. A
+    /// handler that calls [`App::propagate`] still counts as handling it.
+    ///
+    /// Multi-key bindings that can't be reached because a shorter binding runs first are left out.
+    pub fn bindings_for_action(&self, action: &dyn Action, cx: &App) -> Vec<KeyBinding> {
+        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         self.rendered_frame
             .dispatch_tree
-            .bindings_for_action(action, &self.context_stack())
+            .bindings_for_action_on_node(action, node_id, cx)
     }
 
     /// Returns the highest precedence key binding that invokes an action on the currently focused
     /// element. This is more efficient than getting the last result of `bindings_for_action`.
-    pub fn highest_precedence_binding_for_action(&self, action: &dyn Action) -> Option<KeyBinding> {
+    pub fn highest_precedence_binding_for_action(
+        &self,
+        action: &dyn Action,
+        cx: &App,
+    ) -> Option<KeyBinding> {
+        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         self.rendered_frame
             .dispatch_tree
-            .highest_precedence_binding_for_action(action, &self.context_stack())
+            .highest_precedence_binding_for_action_on_node(action, node_id, cx)
     }
 
     /// Returns the key bindings for an action in a context.
@@ -8006,12 +8036,13 @@ impl Window {
         &self,
         action: &dyn Action,
         focus_handle: &FocusHandle,
+        cx: &App,
     ) -> Vec<KeyBinding> {
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let Some(context_stack) = self.context_stack_for_focus_handle(focus_handle) else {
+        let Some(node_id) = dispatch_tree.focusable_node_id(focus_handle.id) else {
             return vec![];
         };
-        dispatch_tree.bindings_for_action(action, &context_stack)
+        dispatch_tree.bindings_for_action_on_node(action, Some(node_id), cx)
     }
 
     /// Returns the highest precedence key binding that would invoke an action on the given focus
@@ -8021,10 +8052,11 @@ impl Window {
         &self,
         action: &dyn Action,
         focus_handle: &FocusHandle,
+        cx: &App,
     ) -> Option<KeyBinding> {
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let context_stack = self.context_stack_for_focus_handle(focus_handle)?;
-        dispatch_tree.highest_precedence_binding_for_action(action, &context_stack)
+        let node_id = dispatch_tree.focusable_node_id(focus_handle.id)?;
+        dispatch_tree.highest_precedence_binding_for_action_on_node(action, Some(node_id), cx)
     }
 
     /// Find the bindings that can follow the current input sequence for the current context stack.
@@ -8032,20 +8064,6 @@ impl Window {
         self.rendered_frame
             .dispatch_tree
             .possible_next_bindings_for_input(input, &self.context_stack())
-    }
-
-    fn context_stack_for_focus_handle(
-        &self,
-        focus_handle: &FocusHandle,
-    ) -> Option<Vec<KeyContext>> {
-        let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let node_id = dispatch_tree.focusable_node_id(focus_handle.id)?;
-        let context_stack: Vec<_> = dispatch_tree
-            .dispatch_path(Some(node_id))
-            .into_iter()
-            .filter_map(|node_id| dispatch_tree.node(node_id).context.clone())
-            .collect();
-        Some(context_stack)
     }
 
     /// Returns a generic event listener that invokes the given listener with the view and context associated with the given view handle.
@@ -9271,11 +9289,48 @@ mod tests {
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
         LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
         Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
-        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        StatefulInteractiveElement as _, StyleRefinement, Styled, TestAppContext, ThermalState,
+        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
+        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        prelude::FluentBuilder as _, px, size,
     };
+
+    #[gpui::test]
+    fn animation_frame_requested_outside_a_view_refreshes_the_window(cx: &mut TestAppContext) {
+        struct CachedChild(Rc<Cell<usize>>);
+
+        impl Render for CachedChild {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                Empty
+            }
+        }
+
+        struct Root(Entity<CachedChild>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.clone().cached(StyleRefinement::default())
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| Root(cx.new(|_| CachedChild(renders.clone()))));
+        cx.run_until_parked_with_frame();
+        let rendered_before = renders.get();
+
+        window
+            .update(cx, |_, window, _| window.request_animation_frame())
+            .unwrap();
+        assert_eq!(
+            renders.get(),
+            rendered_before,
+            "nothing draws before the next frame"
+        );
+
+        cx.run_until_parked_with_frame();
+        assert_eq!(renders.get(), rendered_before + 1);
+    }
 
     #[gpui::test]
     fn borrowed_and_owned_element_state_share_a_slot(cx: &mut TestAppContext) {
@@ -10181,6 +10236,20 @@ mod tests {
             assert!(!pacer.should_defer(start, Some(interval)));
             assert!(pacer.should_defer(start + elapsed / 2, Some(interval)));
             assert!(!pacer.should_defer(start + elapsed, Some(interval)));
+        }
+    }
+
+    #[test]
+    fn frame_throttle_defers_intervals_too_long_for_the_clock() {
+        let start = super::Instant::now();
+        // One interval overflows `Instant` and one overflows `Duration`.
+        for max_fps in [1e-19, 1e-20] {
+            let interval = crate::TimedTransformation::new(Duration::from_secs(1))
+                .with_max_fps(max_fps)
+                .min_frame_interval();
+            let mut pacer = super::FramePacer::default();
+            assert!(!pacer.should_defer(start, interval));
+            assert!(pacer.should_defer(start + Duration::from_secs(60 * 60), interval));
         }
     }
 
@@ -12275,6 +12344,99 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_quads_split_by_interior_and_border_width(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let device = |value: f32| px(value / scale);
+            let mut painted = |width: f32, height: f32, radius: f32, border: [f32; 4], fill| {
+                let [top, right, bottom, left] = border.map(device);
+                window.clear_painted_scene();
+                window.paint_quad(crate::quad(
+                    Bounds::new(Point::default(), size(device(width), device(height))),
+                    device(radius),
+                    fill,
+                    crate::Edges {
+                        top,
+                        right,
+                        bottom,
+                        left,
+                    },
+                    crate::blue(),
+                    crate::BorderStyle::Solid,
+                ));
+                window.flatten_painted_scene().quads.clone()
+            };
+            let filled = crate::Background::from(crate::red());
+            let hollow = crate::Background::from(crate::transparent_black());
+
+            // Small interiors with room for the center can stay whole.
+            for (width, height, radius, border, fill) in [
+                (8., 8., 3., [1.; 4], filled),
+                (24., 24., 12., [0.; 4], filled),
+                (24., 24., 3., [1., 2., 3., 0.], filled),
+                (24., 24., 3., [1.; 4], hollow),
+                (60., 12., 6., [1.; 4], filled),
+            ] {
+                let quads = painted(width, height, radius, border, fill);
+                assert_eq!(quads.len(), 1, "scale={scale}, {width}x{height}");
+                assert_eq!(quads[0].background, fill);
+                assert_eq!(quads[0].border_widths.top, ScaledPixels(border[0]));
+            }
+
+            // Touching the center has the same result from every direction.
+            for border in [
+                [5., 1., 1., 1.],
+                [1., 5., 1., 1.],
+                [1., 1., 5., 1.],
+                [1., 1., 1., 5.],
+            ] {
+                for fill in [filled, hollow] {
+                    let quads = painted(10., 10., 0., border, fill);
+                    assert_eq!(quads.len(), 1, "scale={scale}, {border:?}");
+                }
+            }
+
+            // A transparent gradient must not shade the hole in a border.
+            let gradient = crate::linear_gradient(
+                90.,
+                crate::linear_color_stop(crate::red(), 0.),
+                crate::linear_color_stop(crate::red(), 1.),
+            )
+            .opacity(0.);
+            assert_eq!(painted(10., 10., 0., [1.; 4], gradient).len(), 4);
+
+            // For plain strips the whole area counts, even with a tiny hole.
+            assert_eq!(painted(31., 31., 0., [1.; 4], filled).len(), 1);
+            assert_eq!(painted(32., 32., 0., [1.; 4], filled).len(), 5);
+            assert_eq!(painted(64., 64., 0., [31.; 4], hollow).len(), 4);
+
+            // Straddle the same threshold with the benchmark's rounded markers.
+            assert_eq!(painted(37., 37., 3., [1.; 4], filled).len(), 1);
+            assert_eq!(painted(38., 38., 3., [1.; 4], filled).len(), 5);
+
+            // Large quads emit four strips. Only filled ones add an interior.
+            assert_eq!(painted(64., 64., 3., [1.; 4], filled).len(), 5);
+            assert_eq!(painted(64., 64., 3., [1.; 4], hollow).len(), 4);
+
+            // A border crossing the center still needs separate strips.
+            for border in [
+                [7., 1., 1., 1.],
+                [1., 7., 1., 1.],
+                [1., 1., 7., 1.],
+                [1., 1., 1., 7.],
+            ] {
+                assert_eq!(painted(10., 10., 0., border, filled).len(), 5, "{border:?}");
+                assert_eq!(painted(10., 10., 0., border, hollow).len(), 4, "{border:?}");
+            }
+
+            // Borders that leave no interior still fill the quad with their color.
+            let quads = painted(24., 4., 0., [1., 0., 4., 0.], filled);
+            assert_eq!(quads.len(), 1);
+            assert_eq!(quads[0].background, crate::blue().into());
+        });
+    }
+
+    #[gpui::test]
     fn test_clamped_quad_radii_fit_snapped_bounds(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             window.clear_painted_scene();
@@ -13414,11 +13576,11 @@ mod tests {
                 let parent_focus = cx.focus_handle();
                 let child_focus = cx.focus_handle();
                 window.focus(&child_focus, cx);
-                FnView(Box::new(move |window, _| {
+                FnView(Box::new(move |window, cx| {
                     saw_bindings.set(
-                        !window.bindings_for_action(&ScopedAction).is_empty()
+                        !window.bindings_for_action(&ScopedAction, cx).is_empty()
                             && window
-                                .highest_precedence_binding_for_action(&ScopedAction)
+                                .highest_precedence_binding_for_action(&ScopedAction, cx)
                                 .is_some(),
                     );
                     let (pf, sc, sctx) = (

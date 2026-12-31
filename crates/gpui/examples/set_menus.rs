@@ -4,8 +4,8 @@
 mod example_support;
 
 use gpui::{
-    App, Context, Global, Menu, MenuItem, SharedString, SystemMenuType, Window, WindowOptions,
-    actions, div, prelude::*,
+    App, Context, Global, Menu, MenuItem, MenuRole, SharedString, Window, WindowOptions, actions,
+    div, prelude::*,
 };
 use gpui_platform::application;
 
@@ -98,24 +98,30 @@ impl Global for AppState {}
 
 fn set_app_menus(cx: &mut App) {
     let app_state = cx.global::<AppState>();
-    cx.set_menus([Menu::new("set_menus").items([
-        MenuItem::os_submenu("Services", SystemMenuType::Services),
-        MenuItem::separator(),
-        MenuItem::action("Disabled Item", ToggleCheck).disabled(true),
-        MenuItem::submenu(Menu::new("Disabled Submenu").disabled(true)),
-        MenuItem::separator(),
-        MenuItem::action("List Mode", ToggleCheck).checked(app_state.view_mode == ViewMode::List),
-        MenuItem::submenu(
-            Menu::new("Mode").items([
-                MenuItem::action(ViewMode::List, ToggleCheck)
-                    .checked(app_state.view_mode == ViewMode::List),
-                MenuItem::action(ViewMode::Grid, ToggleCheck)
-                    .checked(app_state.view_mode == ViewMode::Grid),
-            ]),
-        ),
-        MenuItem::separator(),
-        MenuItem::action("Quit", Quit),
-    ])]);
+    cx.set_menus([
+        Menu::new("set_menus").items([
+            #[cfg(target_os = "macos")]
+            MenuItem::submenu(Menu::new("Services").role(MenuRole::Services)),
+            #[cfg(target_os = "macos")]
+            MenuItem::separator(),
+            MenuItem::action("Disabled Item", ToggleCheck).disabled(true),
+            MenuItem::submenu(Menu::new("Disabled Submenu").disabled(true)),
+            MenuItem::separator(),
+            MenuItem::action("List Mode", ToggleCheck)
+                .checked(app_state.view_mode == ViewMode::List),
+            MenuItem::submenu(
+                Menu::new("Mode").items([
+                    MenuItem::action(ViewMode::List, ToggleCheck)
+                        .checked(app_state.view_mode == ViewMode::List),
+                    MenuItem::action(ViewMode::Grid, ToggleCheck)
+                        .checked(app_state.view_mode == ViewMode::Grid),
+                ]),
+            ),
+            MenuItem::separator(),
+            MenuItem::action("Quit", Quit),
+        ]),
+        Menu::new("Windows").role(MenuRole::Window),
+    ]);
 }
 
 // Associate actions using the `actions!` macro (or `Action` derive macro)

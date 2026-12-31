@@ -2185,7 +2185,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     float4 color = t_sprite.Sample(s_sprite, tile_position);
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return float4(color.rgb, color.a * input.opacity);
+        return color * input.opacity;
     }
 
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
@@ -2194,9 +2194,8 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     }
     float distance = rounded_rect_sdf(input.position.xy, sprite.bounds, sprite.corner_radii,
                                       sprite.corner_smoothing);
-    color.a *= input.opacity * saturate(0.5 - distance) *
-        content_mask_alpha(input.position.xy, sprite.content_mask);
-    return color;
+    return color * (input.opacity * saturate(0.5 - distance) *
+        content_mask_alpha(input.position.xy, sprite.content_mask));
 }
 
 /*

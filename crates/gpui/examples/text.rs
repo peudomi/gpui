@@ -365,11 +365,7 @@ fn run_example() {
         if !example_support::load_fonts(cx) {
             return;
         }
-        cx.set_menus(vec![Menu {
-            name: "GPUI Typography".into(),
-            disabled: false,
-            items: vec![],
-        }]);
+        cx.set_menus([Menu::new("GPUI Typography")]);
 
         let fonts = [include_bytes!(
             "../../../assets/fonts/lilex/Lilex-Regular.ttf"

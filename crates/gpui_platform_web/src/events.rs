@@ -9,7 +9,7 @@ use gpui::{
 };
 use wasm_bindgen::prelude::*;
 
-use crate::event_translation::{keystroke_modifiers, wheel_scroll_delta};
+use crate::event_translation::{DomKey, compute_key_char, keystroke_modifiers, wheel_scroll_delta};
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
@@ -701,14 +701,13 @@ impl WebWindowInner {
                 }));
             }
 
-            let key = dom_key_to_gpui_key(&event);
-
-            if is_modifier_only_key(&key) {
+            let Some(keystroke) = keystroke_from_keyboard_event(&event, modifiers, this.is_mac)
+            else {
                 return;
-            }
+            };
 
             let is_held = event.repeat();
-            let key_char = compute_key_char(&event, &key, &modifiers);
+            let key_char = keystroke.key_char.clone();
 
             // The software keyboard must edit the mirror itself: cancelling
             // keydown prevents iOS from updating its autocorrect context and
@@ -719,21 +718,22 @@ impl WebWindowInner {
                 && !modifiers.platform
                 && !modifiers.control
                 && !modifiers.alt
-                && (key_char.is_some() || matches!(key.as_str(), "backspace" | "delete" | "enter"))
+                && (key_char.is_some()
+                    || matches!(keystroke.key.as_str(), "backspace" | "delete" | "enter"))
             {
                 return;
             }
 
-            let keystroke = Keystroke {
-                modifiers: keystroke_modifiers(&key, modifiers),
-                key,
-                key_char: key_char.clone(),
-            };
-
             let result = this.dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
                 keystroke,
                 is_held,
-                prefer_character_input: false,
+                // The keystroke names the key without AltGr, so a binding such as
+                // `ctrl-alt-a` could otherwise swallow a typed `ą`. Firefox also
+                // reports Option as AltGraph, but there bindings come first, as in
+                // GPUI's macOS platform.
+                prefer_character_input: !this.is_mac
+                    && modifiers.alt
+                    && event.get_modifier_state("AltGraph"),
             }));
 
             if let Some(result) = result {
@@ -780,18 +780,9 @@ impl WebWindowInner {
                 }));
             }
 
-            let key = dom_key_to_gpui_key(&event);
-
-            if is_modifier_only_key(&key) {
+            let Some(keystroke) = keystroke_from_keyboard_event(&event, modifiers, this.is_mac)
+            else {
                 return;
-            }
-
-            let key_char = compute_key_char(&event, &key, &modifiers);
-
-            let keystroke = Keystroke {
-                modifiers: keystroke_modifiers(&key, modifiers),
-                key,
-                key_char,
             };
 
             let result = this.dispatch_input(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
@@ -1197,40 +1188,26 @@ impl WebWindowInner {
     }
 }
 
-fn dom_key_to_gpui_key(event: &web_sys::KeyboardEvent) -> String {
-    let key = event.key();
-    match key.as_str() {
-        "Enter" => "enter".to_string(),
-        "Backspace" => "backspace".to_string(),
-        "Tab" => "tab".to_string(),
-        "Escape" => "escape".to_string(),
-        "Delete" => "delete".to_string(),
-        " " => "space".to_string(),
-        "ArrowLeft" => "left".to_string(),
-        "ArrowRight" => "right".to_string(),
-        "ArrowUp" => "up".to_string(),
-        "ArrowDown" => "down".to_string(),
-        "Home" => "home".to_string(),
-        "End" => "end".to_string(),
-        "PageUp" => "pageup".to_string(),
-        "PageDown" => "pagedown".to_string(),
-        "Insert" => "insert".to_string(),
-        "Control" => "control".to_string(),
-        "Alt" => "alt".to_string(),
-        "Shift" => "shift".to_string(),
-        "Meta" => "platform".to_string(),
-        "CapsLock" => "capslock".to_string(),
-        other => {
-            if let Some(rest) = other.strip_prefix('F') {
-                if let Ok(number) = rest.parse::<u8>() {
-                    if (1..=35).contains(&number) {
-                        return format!("f{number}");
-                    }
-                }
-            }
-            other.to_lowercase()
-        }
+/// Returns `None` for keys that are not keystrokes on their own, such as Shift.
+fn keystroke_from_keyboard_event(
+    event: &web_sys::KeyboardEvent,
+    modifiers: Modifiers,
+    is_mac: bool,
+) -> Option<Keystroke> {
+    let dom_key = DomKey {
+        key: &event.key(),
+        code: &event.code(),
+        key_code: event.key_code(),
+    };
+    let key = dom_key.to_gpui_key(modifiers, is_mac);
+    if is_modifier_only_key(&key) {
+        return None;
     }
+    Some(Keystroke {
+        modifiers: keystroke_modifiers(&key, modifiers),
+        key,
+        key_char: compute_key_char(dom_key.key, modifiers, is_mac),
+    })
 }
 
 fn dom_mouse_button_to_gpui(button: i16) -> MouseButton {
@@ -1343,34 +1320,6 @@ fn keystroke_inserts_text(modifiers: &Modifiers, is_mac: bool) -> bool {
     } else {
         modifiers.is_subset_of(&Modifiers::shift()) || (modifiers.control && modifiers.alt)
     }
-}
-
-fn compute_key_char(
-    event: &web_sys::KeyboardEvent,
-    gpui_key: &str,
-    modifiers: &Modifiers,
-) -> Option<String> {
-    // AltGr arrives as control+alt with the composed character in
-    // `event.key()`; bare Command/Control combinations are not text.
-    if (modifiers.platform || modifiers.control) && !(modifiers.control && modifiers.alt) {
-        return None;
-    }
-
-    if is_modifier_only_key(gpui_key) {
-        return None;
-    }
-
-    if gpui_key == "space" {
-        return Some(" ".to_string());
-    }
-
-    let raw_key = event.key();
-
-    if raw_key.len() == 1 {
-        return Some(raw_key);
-    }
-
-    None
 }
 
 fn pointer_position_in_element(event: &web_sys::PointerEvent) -> Point<Pixels> {

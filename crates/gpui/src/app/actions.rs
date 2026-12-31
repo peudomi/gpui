@@ -1,7 +1,7 @@
 use crate::{Action, App, DispatchPhase, Window};
 use gpui_util::ResultExt;
 use itertools::Either;
-use std::any::TypeId;
+use std::{any::TypeId, mem};
 
 impl App {
     /// Register a global handler at the end of the bubble phase. Handlers run newest first.
@@ -76,7 +76,12 @@ impl App {
         mut window: Option<&mut Window>,
     ) {
         let action_type = action.as_any().type_id();
-        let Some(mut listeners) = self.global_action_listeners.remove(&action_type) else {
+        // Leave the entry in place, so that the action still counts as handled meanwhile.
+        let Some(mut listeners) = self
+            .global_action_listeners
+            .get_mut(&action_type)
+            .map(mem::take)
+        else {
             return;
         };
         let ordered = match phase {
@@ -97,10 +102,9 @@ impl App {
             }
         }
 
-        if let Some(registered_during_dispatch) = self.global_action_listeners.remove(&action_type)
-        {
-            listeners.extend(registered_during_dispatch);
-        }
-        self.global_action_listeners.insert(action_type, listeners);
+        let registered_during_dispatch =
+            self.global_action_listeners.entry(action_type).or_default();
+        listeners.append(registered_during_dispatch);
+        *registered_during_dispatch = listeners;
     }
 }

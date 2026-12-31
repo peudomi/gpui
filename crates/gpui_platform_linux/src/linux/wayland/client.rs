@@ -904,10 +904,14 @@ impl WaylandClientStatePtr {
         {
             state.mouse_focused_window = Some(window);
         }
-        if let Some(window) = state.keyboard_focused_window.take()
-            && !window.ptr_eq(&closed_window)
-        {
-            state.keyboard_focused_window = Some(window);
+        if let Some(window) = state.keyboard_focused_window.take() {
+            if window.ptr_eq(&closed_window) {
+                // The Leave for this window is lost if the seat's capabilities changed and its
+                // keyboard was replaced. The repeat would then reach the next focused window.
+                state.repeat.current_id += 1;
+            } else {
+                state.keyboard_focused_window = Some(window);
+            }
         }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
@@ -977,6 +981,23 @@ impl WaylandClientState {
 ///
 /// Not `Clone`: dropping it tears down the connection and its event-loop sources.
 pub(crate) struct WaylandConnection(Rc<RefCell<WaylandClientState>>);
+
+#[cfg(test)]
+impl WaylandConnection {
+    /// The fractional scale objects of the open windows, or `None` if the compositor doesn't
+    /// support them.
+    pub(crate) fn fractional_scales(
+        &self,
+    ) -> Option<Vec<wp_fractional_scale_v1::WpFractionalScaleV1>> {
+        let state = self.0.borrow();
+        state.globals.fractional_scale_manager.as_ref()?;
+        let scales = state
+            .windows
+            .values()
+            .filter_map(WaylandWindowStatePtr::fractional_scale);
+        Some(scales.collect())
+    }
+}
 
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
@@ -2465,7 +2486,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 cursor_begin,
                 cursor_end,
             } => {
-                state.composing = true;
+                state.composing = text.as_deref().is_some_and(|text| !text.is_empty());
                 state.ime_pre_edit_range = text.as_deref().and_then(|text| {
                     utf8_byte_range_to_utf16_range(text, cursor_begin, cursor_end)
                 });
@@ -2481,7 +2502,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 if let Some(text) = state.ime_pre_edit.take() {
                     let range = state.ime_pre_edit_range.take();
                     drop(state);
-                    window.handle_ime(ImeInput::SetMarkedText(text, range));
+                    window.handle_ime(ImeInput::from_preedit(text, range));
                     if let Some(area) = window.get_ime_area() {
                         let mut state = client.borrow_mut();
                         set_ime_cursor_rectangle_after_done(

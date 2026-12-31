@@ -15,9 +15,9 @@ use std::{fmt, rc::Rc, time::Duration};
 
 use gpui::{
     App, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext, Bounds,
-    BoxShadow, ContentMask, Context, Corners, DevicePixels, Hsla, IntoElement, PaintedPath, Path,
-    PathBuilder, Pixels, Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId,
-    TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
+    BoxShadow, ContentMask, Context, Corners, DevicePixels, Edges, Hsla, IntoElement, PaintedPath,
+    ParentElement as _, Path, PathBuilder, Pixels, Render, Scene, SharedString, Styled, TextAlign,
+    TextRun, TileId, TransformationMatrix, UnderlineStyle, Window, canvas, div, fill, hsla, point,
     private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
     px, size,
 };
@@ -638,12 +638,250 @@ fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     cx.run_until_idle();
 }
 
+/// Many small quads, such as the markers on a map. Lengths are in device pixels, and
+/// `pitch` is the distance from one marker to the next.
+#[derive(Clone, Copy)]
+struct MarkerGrid {
+    count: usize,
+    side: usize,
+    pitch: usize,
+    radius: f32,
+    border: f32,
+}
+
+impl fmt::Display for MarkerGrid {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}px-r{}-b{}-every{}px-{}",
+            self.side, self.radius, self.border, self.pitch, self.count
+        )
+    }
+}
+
+fn marker_grids() -> Vec<MarkerGrid> {
+    // A dotted canvas at 2x scale. Even a 3 px circle has a nonempty interior.
+    let mut cases = vec![MarkerGrid {
+        count: 3_000,
+        side: 3,
+        pitch: 40,
+        radius: 1.5,
+        border: 0.,
+    }];
+    for (side, count) in [
+        (8, 10_000),
+        (16, 2_000),
+        (24, 2_000),
+        (32, 2_000),
+        (48, 2_000),
+    ] {
+        for (radius, border) in [(0., 0.), (3., 0.), (0., 1.), (3., 1.)] {
+            cases.push(MarkerGrid {
+                count,
+                side,
+                pitch: side + 2,
+                radius,
+                border,
+            });
+        }
+    }
+    // The last size kept whole and the first one split, then markers that overlap,
+    // where a split marker's interior also hides what's under it.
+    for (side, pitch) in [(37, 39), (38, 40), (24, 12), (37, 18), (38, 19), (48, 24)] {
+        cases.push(MarkerGrid {
+            count: 2_000,
+            side,
+            pitch,
+            radius: 3.,
+            border: 1.,
+        });
+    }
+    cases
+}
+
+impl Render for MarkerGrid {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let grid = *self;
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let scale = window.scale_factor();
+                let side = px(grid.side as f32 / scale);
+                let pitch = grid.pitch as f32 / scale;
+                for index in 0..grid.count {
+                    let x = px((index % 100) as f32 * pitch);
+                    let y = px((index / 100) as f32 * pitch);
+                    let bounds = Bounds::new(point(x, y), size(side, side));
+                    window.paint_quad(
+                        fill(bounds, gpui::red())
+                            .corner_radii(px(grid.radius / scale))
+                            .border_widths(px(grid.border / scale))
+                            .border_color(gpui::blue()),
+                    );
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+#[gpui::bench(inputs = marker_grids(), input_name = "case", group = "Primitives/markers", fps = 120)]
+fn paint_markers(case: &MarkerGrid, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    let scale = window.update(|window, _| window.scale_factor());
+    let pitch = case.pitch;
+    let width = px((100 * pitch + case.side) as f32 / scale);
+    let height = px((case.count.div_ceil(100) * pitch + case.side) as f32 / scale);
+    window.simulate_resize(size(width, height));
+    let grid = *case;
+    let root = window.update(|window, cx| window.replace_root(cx, |_, _| grid));
+    cx.run_until_idle();
+    window.update(|window, _| window.refresh());
+    cx.run_until_idle();
+    cx.bench_renderer(root, |_, _, cx| cx.notify());
+    window.update(|window, _| {
+        // A whole marker and its strips share the same bounds. The clipped
+        // pieces must tile each marker exactly once on either revision.
+        let scene = window.rendered_scene();
+        let mut markers = vec![Vec::new(); case.count];
+        for (index, quad) in scene.quads.iter().enumerate() {
+            if quad.bounds.size.width.0 != case.side as f32
+                || quad.bounds.size.height.0 != case.side as f32
+            {
+                continue;
+            }
+            let x = quad.bounds.origin.x.0 as usize;
+            let y = quad.bounds.origin.y.0 as usize;
+            assert_eq!((x % pitch, y % pitch), (0, 0));
+            assert!(x / pitch < 100);
+            let clip = quad.bounds.intersect(&quad.content_mask.bounds);
+            assert!(!clip.is_empty());
+            markers[(y / pitch) * 100 + x / pitch].push((index, clip));
+        }
+        for (i, pieces) in markers.iter().enumerate() {
+            assert!(matches!(pieces.len(), 1 | 5), "{case} marker {i}");
+            let mut area = 0.;
+            for (j, (index, clip)) in pieces.iter().enumerate() {
+                assert!(pieces[..j].iter().all(|(_, other)| !clip.intersects(other)));
+                area += clip.size.width.0 * clip.size.height.0;
+
+                // Check paint order where the right or lower neighbor overlaps.
+                if pitch < case.side {
+                    for next in [i + 1, i + 100].into_iter().filter_map(|n| markers.get(n)) {
+                        for (later, other) in next {
+                            assert!(!clip.intersects(other) || index < later);
+                        }
+                    }
+                }
+            }
+            assert!(
+                (area - (case.side * case.side) as f32).abs() < 0.001,
+                "{case} marker {i}"
+            );
+        }
+        scene.report_scene_stats(format_args!("Primitives/markers/{case}"));
+    });
+    window.update(|window, _| window.remove_window());
+    cx.run_until_idle();
+}
+
+/// Small elements with a background, a border and a glyph, such as keycaps. Unlike a
+/// marker, an element paints its border over its content, as a separate hollow quad.
+/// `side` is in device pixels.
+#[derive(Clone, Copy)]
+struct BorderedElements {
+    count: usize,
+    side: usize,
+}
+
+impl BorderedElements {
+    const COLUMNS: usize = 40;
+
+    fn pitch(self) -> usize {
+        self.side + 8
+    }
+}
+
+impl fmt::Display for BorderedElements {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}px-{}", self.side, self.count)
+    }
+}
+
+impl Render for BorderedElements {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let elements = *self;
+        let scale = window.scale_factor();
+        let device = move |length: usize| px(length as f32 / scale);
+        div()
+            .size_full()
+            .children((0..elements.count).map(move |index| {
+                div()
+                    .absolute()
+                    .left(device(index % Self::COLUMNS * elements.pitch()))
+                    .top(device(index / Self::COLUMNS * elements.pitch()))
+                    .size(device(elements.side))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(device(4))
+                    .border(device(1))
+                    .border_color(gpui::blue())
+                    .bg(gpui::green())
+                    .text_size(device(12))
+                    .line_height(device(14))
+                    .child("K")
+            }))
+    }
+}
+
+// The smaller elements keep their quads whole and the larger ones split them.
+#[gpui::bench(
+    inputs = [24, 48].map(|side| BorderedElements { count: 1_000, side }),
+    input_name = "case",
+    group = "Primitives/bordered-elements",
+    fps = 120
+)]
+fn paint_bordered_elements(case: &BorderedElements, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    let scale = window.update(|window, _| window.scale_factor());
+    let extent = |count: usize| px((count * case.pitch()) as f32 / scale);
+    window.simulate_resize(size(
+        extent(BorderedElements::COLUMNS),
+        extent(case.count.div_ceil(BorderedElements::COLUMNS)),
+    ));
+    let elements = *case;
+    let root = window.update(|window, cx| window.replace_root(cx, |_, _| elements));
+    cx.run_until_idle();
+    window.update(|window, _| window.refresh());
+    cx.run_until_idle();
+    cx.bench_renderer(root, |_, _, cx| cx.notify());
+    window.update(|window, _| {
+        let scene = window.rendered_scene();
+        let glyphs = scene.monochrome_sprites.len() + scene.subpixel_sprites.len();
+        assert_eq!(glyphs, case.count, "{case} glyphs");
+        // Each border is one hollow quad or four strips of it.
+        let borders = scene
+            .quads
+            .iter()
+            .filter(|quad| quad.border_widths != Edges::default())
+            .count();
+        assert!(
+            borders == case.count || borders == 4 * case.count,
+            "{case}: {borders} border quads"
+        );
+        scene.report_scene_stats(format_args!("Primitives/bordered-elements/{case}"));
+    });
+    window.update(|window, _| window.remove_window());
+    cx.run_until_idle();
+}
+
 gpui::bench_group!(
     name = benches;
     config = criterion::Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines
+    targets = paint_rectangles, paint_markers, paint_bordered_elements, scene_ordering, scene_finish, text_lines
 );
 gpui::bench_main!(benches);

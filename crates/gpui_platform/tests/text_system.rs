@@ -14,7 +14,9 @@ use gpui::{
 use std::{
     borrow::Cow,
     mem,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
 };
 
 const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
@@ -44,6 +46,9 @@ const FORMAT_13_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestForm
 /// Has a glyph for "x" but none for "m", and 1024 units per em. See
 /// `crates/gpui/test_fonts/make_test_without_m_font.py`.
 const WITHOUT_M_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf");
+/// Has no space, and a `.notdef` without width, as some icon fonts do. See
+/// `crates/gpui/test_fonts/make_test_without_space_font.py`.
+const WITHOUT_SPACE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutSpace.ttf");
 
 /// Whether a text system applies an OpenType feature when the font doesn't mention it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -690,6 +695,18 @@ fn layout_line_with_separators_at_line_edges() -> Result<()> {
     Ok(())
 }
 
+/// Text systems differ in whether they draw text no font run covers, but none may panic, even
+/// before any font has been requested.
+#[test]
+fn layout_line_without_font_runs() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    for text in ["", "abc", "ab\u{001c}cd"] {
+        let layout = text_system.layout_line(text, px(14.), &[]);
+        assert_eq!(layout.len, text.len(), "{text:?}");
+    }
+    Ok(())
+}
+
 /// Glyph indices must stay absolute and positions ordered across paragraph boundaries, otherwise
 /// cursor placement and hit testing desync. Uses single-direction text so visual order matches
 /// logical order.
@@ -1288,6 +1305,30 @@ fn tabs_advance_to_the_next_four_space_stop() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Icon fonts such as Codicon have no space to measure a tab by. They still shape the characters
+/// they cover.
+#[test]
+fn fonts_without_a_space_shape_their_characters() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(WITHOUT_SPACE_FONT)])?;
+    let font_id = text_system.font_id(&font("GpuiTestWithoutSpace"))?;
+
+    let layout = text_system.layout_line("mx", px(10.), &[FontRun { font_id, len: 2 }]);
+
+    let glyphs = layout
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.id))
+        .collect::<Vec<_>>();
+    assert_eq!(glyphs, [GlyphId(1), GlyphId(2)]);
+    assert!(
+        (layout.width - px(12.)).abs() < px(0.01),
+        "{:?}",
+        layout.width
+    );
     Ok(())
 }
 
@@ -2100,6 +2141,70 @@ fn graphemes_no_font_covers_are_reported() -> Result<()> {
     }];
     text_system.layout_line(&text, px(16.), &runs);
     assert_eq!(sink.take(), []);
+    Ok(())
+}
+
+/// Text systems hold no locks while they report missing glyphs, so a sink can load a font for them,
+/// shape text again or remove itself.
+#[test]
+fn missing_glyph_sinks_can_use_the_text_system() -> Result<()> {
+    struct ReentrantSink {
+        text_system: Arc<dyn PlatformTextSystem>,
+        result: mpsc::Sender<Result<Vec<MissingGlyph>>>,
+    }
+
+    impl ReentrantSink {
+        fn use_text_system(&self) -> Result<()> {
+            self.text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+            assert!(
+                self.text_system
+                    .all_font_names()
+                    .contains(&"Lilex".to_owned())
+            );
+            let font_id = self.text_system.font_id(&font("Lilex"))?;
+            self.text_system
+                .glyph_for_char(font_id, 'a')
+                .context("missing glyph")?;
+            self.text_system
+                .layout_line("a", px(16.), &[FontRun { font_id, len: 1 }]);
+            self.text_system.set_missing_glyph_sink(None);
+            Ok(())
+        }
+    }
+
+    impl MissingGlyphSink for ReentrantSink {
+        fn report(&self, missing_glyphs: Vec<MissingGlyph>) {
+            let result = self.use_text_system().map(|()| missing_glyphs);
+            self.result.send(result).ok();
+        }
+    }
+
+    let text_system = text_system_with_ibm_plex()?;
+    let font_id = text_system.font_id(&font("IBM Plex Sans"))?;
+    let (result, results) = mpsc::channel();
+    text_system.set_missing_glyph_sink(Some(Arc::new(ReentrantSink {
+        text_system: text_system.clone(),
+        result,
+    })));
+
+    // A thread of its own, so a deadlock fails the test instead of hanging it.
+    thread::spawn(move || {
+        let runs = [FontRun {
+            font_id,
+            len: UNCOVERED_GRAPHEME.len(),
+        }];
+        text_system.layout_line(UNCOVERED_GRAPHEME, px(16.), &runs);
+    });
+    let missing_glyphs = results
+        .recv_timeout(Duration::from_secs(30))
+        .context("the sink didn't finish using the text system")??;
+    assert_eq!(
+        missing_glyphs,
+        [MissingGlyph::new(
+            UNCOVERED_GRAPHEME.into(),
+            FallbackFontClass::Proportional
+        )]
+    );
     Ok(())
 }
 

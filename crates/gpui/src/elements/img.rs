@@ -1,5 +1,5 @@
 use crate::{
-    AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Element, ElementId, Entity,
+    AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Display, Element, ElementId, Entity,
     GlobalElementId, Hitbox, ImageCache, ImageSource, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful, StatefulInteractiveElement,
     StyleRefinement, Styled, Task, Window, element::ElementBox, px,
@@ -345,7 +345,15 @@ impl Element for Img {
             Default::default(),
             window,
             cx,
-            |_, _, hitbox, window, cx| {
+            |style, _, hitbox, window, cx| {
+                // Group styles need the group's hitbox, which is known only while painting, so they
+                // can show the image after this. Drop the replacement so that it isn't painted
+                // without prepaint.
+                if style.display == Display::None {
+                    request_layout.replacement = None;
+                    return hitbox;
+                }
+
                 if let Some(replacement) = &mut request_layout.replacement {
                     replacement.prepaint(window, cx);
                 }
@@ -374,6 +382,11 @@ impl Element for Img {
             window,
             cx,
             |style, window, cx| {
+                // skip the image and its replacement
+                if style.display == Display::None {
+                    return;
+                }
+
                 let cache = window.resolve_image_cache(self.image_cache.as_ref());
                 if let Some(Ok(data)) = source.use_data(cache, window, cx) {
                     if data.frame_count() == 0 {
@@ -422,10 +435,10 @@ mod tests {
     use super::*;
     use crate::RenderImage;
     use crate::{
-        AppContext as _, Context, Corners, DevicePixels, IntoElement, ParentElement as _, Render,
-        Size, TestAppContext, canvas, div, point, px, relative, size,
+        AppContext as _, Context, Corners, DevicePixels, ImageCacheError, IntoElement, Modifiers,
+        ParentElement as _, Render, Size, TestAppContext, canvas, div, point, px, relative, size,
     };
-    use std::sync::Arc;
+    use std::{cell::Cell, rc::Rc, sync::Arc};
 
     const TEST_IMG_ID: &str = "test-img";
 
@@ -459,6 +472,53 @@ mod tests {
             .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
                 img(ImageSource::Render(test_image(0))).into_any_element()
             });
+    }
+
+    #[gpui::test]
+    fn hidden_image_skips_its_fallback(cx: &mut TestAppContext) {
+        cx.add_empty_window()
+            .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(|_: &mut Window, _: &mut App| {
+                    Some(Err(ImageCacheError::Asset("missing".into())))
+                })
+                .hidden()
+                .with_fallback(|| "fallback".into_any_element())
+                .into_any_element()
+            });
+    }
+
+    #[gpui::test]
+    fn fallback_hidden_in_prepaint_is_not_painted_by_a_group_style(cx: &mut TestAppContext) {
+        struct HiddenUntilGroupHover {
+            fallback_painted: Rc<Cell<bool>>,
+        }
+
+        impl Render for HiddenUntilGroupHover {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let fallback_painted = self.fallback_painted.clone();
+                div().group("row").size(px(100.)).child(
+                    img(|_: &mut Window, _: &mut App| {
+                        Some(Err(ImageCacheError::Asset("missing".into())))
+                    })
+                    .hidden()
+                    .group_hover("row", |style| style.flex())
+                    .with_fallback(move || {
+                        let fallback_painted = fallback_painted.clone();
+                        canvas(|_, _, _| {}, move |_, _, _, _| fallback_painted.set(true))
+                            .into_any_element()
+                    }),
+                )
+            }
+        }
+
+        let fallback_painted = Rc::new(Cell::new(false));
+        let (_, mut cx) = cx.add_window_view(|_, _| HiddenUntilGroupHover {
+            fallback_painted: fallback_painted.clone(),
+        });
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked_with_frame();
+        assert!(!fallback_painted.get());
     }
 
     fn test_svg_image(cx: &TestAppContext) -> Arc<RenderImage> {

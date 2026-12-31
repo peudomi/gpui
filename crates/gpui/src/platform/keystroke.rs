@@ -372,7 +372,10 @@ impl KeybindingKeystroke {
 fn is_printable_key(key: &str) -> bool {
     !matches!(
         key,
-        "f1" | "f2"
+        "tab"
+            | "enter"
+            | "f1"
+            | "f2"
             | "f3"
             | "f4"
             | "f5"
@@ -785,5 +788,25 @@ mod tests {
         for source in ["a-", "ctrl-k-", "ctrl-k--", "enter-"] {
             assert!(Keystroke::parse(source).is_err(), "parsed {source:?}");
         }
+    }
+
+    #[test]
+    fn tab_and_enter_without_key_char_are_not_ime_in_progress() {
+        for (source, simulated_char) in [("tab", "\t"), ("enter", "\n")] {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert_eq!(keystroke.key_char, None);
+            assert!(
+                !keystroke.is_ime_in_progress(),
+                "{source:?} without key_char should not report IME in progress"
+            );
+            assert_eq!(
+                keystroke.with_simulated_ime().key_char.as_deref(),
+                Some(simulated_char)
+            );
+        }
+
+        let dead_key = Keystroke::parse("a").unwrap();
+        assert_eq!(dead_key.key_char, None);
+        assert!(dead_key.is_ime_in_progress());
     }
 }

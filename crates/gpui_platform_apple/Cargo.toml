@@ -26,7 +26,7 @@ harness = false
 [features]
 default = []
 test-support = ["gpui/test-support"]
-font-kit = ["dep:font-kit", "dep:core-text", "dep:objc2-core-text", "dep:pathfinder_geometry"]
+font-kit = ["dep:font-kit", "dep:core-text", "dep:memmap2", "dep:objc2-core-text", "dep:pathfinder_geometry"]
 
 [dependencies]
 gpui.workspace = true
@@ -46,6 +46,7 @@ gpui_util.workspace = true
 libc.workspace = true
 log.workspace = true
 mach2.workspace = true
+memmap2 = { version = "0.9.0", optional = true }
 objc2.workspace = true
 objc2-core-foundation = { workspace = true, features = ["std", "CFData", "CFDictionary", "CFString", "CFNumber", "CFBase", "CFCGTypes"] }
 objc2-core-text = { workspace = true, optional = true, features = ["CTParagraphStyle"] }
