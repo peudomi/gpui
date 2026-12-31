@@ -6,10 +6,10 @@ use gpui::TextAlign;
 use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Edges, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, UTF16Selection, WeakFocusHandle, Window, actions, div, point,
-    prelude::FluentBuilder as _, px,
+    KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UTF16Selection, WeakFocusHandle,
+    Window, actions, div, point, prelude::FluentBuilder as _, px,
 };
 use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
 use ropey::{Rope, RopeSlice};
@@ -1003,6 +1003,23 @@ impl<M: InputModeKind> InputBaseState<M> {
         !M::MULTI_LINE
     }
 
+    /// The key context of this input. `readonly` leaves Enter and Space to
+    /// whatever an input that cannot be edited is the trigger of.
+    ///
+    /// Built from its entries, as this runs every frame and parsing the same
+    /// text would copy each of them.
+    fn key_context(&self) -> KeyContext {
+        let mut context = KeyContext::default();
+        context.add(CONTEXT);
+        if self.is_code_editor() {
+            context.set("mode", "editor");
+        }
+        if !self.is_editable() {
+            context.add("readonly");
+        }
+        context
+    }
+
     /// Whether this input is a source-code editor.
     #[inline]
     pub fn is_code_editor(&self) -> bool {
@@ -1321,11 +1338,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                 language,
                 highlighter,
                 bracket_matches,
+                bracket_pair_color_state,
                 ..
             } => {
                 language.set_name(new_language.into());
                 *highlighter.borrow_mut() = None;
                 **bracket_matches = Default::default();
+                *bracket_pair_color_state = None;
             }
             _ => {}
         }
@@ -1437,6 +1456,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.display_map.set_fold_candidates(candidates);
         }
         self.refresh_bracket_matches(cx);
+        self.refresh_bracket_pair_colors(cx);
         cx.notify();
     }
 
@@ -1478,10 +1498,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         let line_height = last_layout.line_height;
         let target_row = self.text.offset_to_point(offset.min(self.text.len())).row;
 
-        let mut y_offset = last_layout.visible_top;
-        for (vi, line) in last_layout.lines.iter().enumerate() {
-            let (spacer_above, spacer_below) = last_layout.spacers(vi);
-            y_offset += spacer_above;
+        for (vi, (line, (top, _))) in last_layout
+            .lines
+            .iter()
+            .zip(last_layout.row_extents())
+            .enumerate()
+        {
             let buffer_line = last_layout.visible_buffer_lines[vi];
             if buffer_line == target_row {
                 let prev_lines_offset = last_layout.visible_line_byte_offsets[vi];
@@ -1493,11 +1515,9 @@ impl<M: InputModeKind> InputBaseState<M> {
                     .position_for_index(local_offset, last_layout, false)
                     .unwrap_or_else(|| point(px(0.), px(0.)));
                 let sub_line_index = (pos.y / line_height) as usize;
-                let adjusted_pos = point(pos.x + last_layout.text_origin_x, pos.y + y_offset);
+                let adjusted_pos = point(pos.x + last_layout.text_origin_x, pos.y + top);
                 return (vi, sub_line_index, Some(adjusted_pos));
             }
-
-            y_offset += line.size(line_height).height + spacer_below;
         }
         (0, 0, None)
     }
@@ -4060,6 +4080,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let range =
             text.clip_offset(range.start, Bias::Left)..text.clip_offset(range.end, Bias::Right);
         self.mode.adjust_bracket_matches(&range, new_text.len());
+        self.mode.adjust_bracket_pair_colors(&range, new_text.len());
         if self.undo_manager.has_suspended_steps()
             && (token_delta.is_some() || text.slice(range.clone()) != new_text)
         {
@@ -4309,6 +4330,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.text.replace(range.clone(), new_text);
             self.document_revision = self.document_revision.wrapping_add(1);
             self.mode.adjust_bracket_matches(&range, new_text.len());
+            self.mode.adjust_bracket_pair_colors(&range, new_text.len());
             if token_aware {
                 self.replay_tokens(
                     &raw_range,
@@ -4753,29 +4775,27 @@ impl<M: InputModeKind> InputBaseState<M> {
         // - included the scroll offset.
         let inner_position = position - bounds.origin - point(text_origin_x, px(0.));
 
-        let mut y_offset = last_layout.visible_top;
         // Position relative to the last line walked, kept for a pointer that ends up
         // below every line.
         let mut last_line_pos = None;
 
         // Traverse visible buffer lines (compact, no hidden entries)
-        for (vi, (line_layout, &buffer_line)) in last_layout
+        for (vi, ((line_layout, &buffer_line), (top, height))) in last_layout
             .lines
             .iter()
             .zip(last_layout.visible_buffer_lines.iter())
+            .zip(last_layout.row_extents())
             .enumerate()
         {
             let line_start_offset = last_layout.visible_line_byte_offsets[vi];
             let (spacer_above, spacer_below) = last_layout.spacers(vi);
-            y_offset += spacer_above;
-            let height = line_layout.size(line_height).height;
             let ghost_height = match last_layout.ghost_lines {
                 Some((ghost_row, ghost_height)) if ghost_row == buffer_line => ghost_height,
                 _ => px(0.),
             };
 
             // Calculate line origin for this display row
-            let line_origin = point(px(0.), y_offset);
+            let line_origin = point(px(0.), top);
             let mut pos = inner_position - line_origin;
             // A pointer on a spacer row, or on the ghost lines, is on the row
             // of text it stands beside.
@@ -4810,7 +4830,6 @@ impl<M: InputModeKind> InputBaseState<M> {
                 return (self.resolve_index(line_start_offset), false, 0);
             }
 
-            y_offset += height + ghost_height + spacer_below;
             last_line_pos = Some(pos);
         }
 
@@ -6408,7 +6427,6 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         let mut start_origin = None;
         let mut end_origin = None;
         let text_origin = point(last_layout.text_origin_x, px(0.));
-        let mut y_offset = last_layout.visible_top;
 
         let start_row = self
             .text
@@ -6419,13 +6437,16 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .offset_to_point(range.end.min(self.text.len()))
             .row;
 
-        for (vi, line) in last_layout.lines.iter().enumerate() {
+        for (vi, (line, (top, _))) in last_layout
+            .lines
+            .iter()
+            .zip(last_layout.row_extents())
+            .enumerate()
+        {
             if start_origin.is_some() && end_origin.is_some() {
                 break;
             }
 
-            let (spacer_above, spacer_below) = last_layout.spacers(vi);
-            y_offset += spacer_above;
             let buffer_line = last_layout.visible_buffer_lines[vi];
             let index_offset = last_layout.visible_line_byte_offsets[vi];
 
@@ -6437,7 +6458,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 let p = line
                     .position_for_index(local_offset, last_layout, false)
                     .unwrap_or_else(|| point(px(0.), px(0.)));
-                start_origin = Some(p + point(px(0.), y_offset));
+                start_origin = Some(p + point(px(0.), top));
             }
 
             if end_origin.is_none() && buffer_line == end_row {
@@ -6448,10 +6469,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 let p = line
                     .position_for_index(local_offset, last_layout, false)
                     .unwrap_or_else(|| point(px(0.), px(0.)));
-                end_origin = Some(p + point(px(0.), y_offset));
+                end_origin = Some(p + point(px(0.), top));
             }
-
-            y_offset += line.size(line_height).height + spacer_below;
         }
 
         let start_origin = start_origin.or_else(|| {
@@ -6480,21 +6499,21 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let last_layout = self.last_layout.as_ref()?;
-        // The same origin as `resolve_mouse_position`: past the gutter, at the first
-        // visible line.
-        let inner_point = self.last_bounds?.localize(&point)?
-            - gpui::point(last_layout.text_origin_x, last_layout.visible_top);
+        // The same origin as `resolve_mouse_position`: past the gutter.
+        let inner_point =
+            self.last_bounds?.localize(&point)? - gpui::point(last_layout.text_origin_x, px(0.));
 
-        let mut line_top = px(0.);
-        for (vi, line) in last_layout.lines.iter().enumerate() {
-            let (spacer_above, spacer_below) = last_layout.spacers(vi);
-            line_top += spacer_above;
+        for (vi, (line, (top, _))) in last_layout
+            .lines
+            .iter()
+            .zip(last_layout.row_extents())
+            .enumerate()
+        {
             let offset = last_layout.visible_line_byte_offsets[vi];
-            let line_point = inner_point - gpui::point(px(0.), line_top);
+            let line_point = inner_point - gpui::point(px(0.), top);
             if let Some(utf8_index) = line.index_for_position(line_point, last_layout) {
                 return Some(self.offset_to_utf16(self.resolve_index(offset + utf8_index)));
             }
-            line_top += line.size(last_layout.line_height).height + spacer_below;
         }
 
         None
@@ -6591,7 +6610,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         let element = div()
             .id(EDITOR_ELEMENT_ID)
-            .key_context(CONTEXT)
+            .key_context(self.key_context())
             .when_some(self.accessibility.as_ref(), |this, accessibility| {
                 this.when_some(accessibility.role, |this, role| this.role(role))
                     .when_some(accessibility.label.clone(), |this, label| {
@@ -16686,6 +16705,771 @@ mod tests {
         assert_eq!(bracket_matches(input, &mut cx), [1..2, 2..3]);
         input.update_in(&mut cx, |state, window, cx| state.unmark_text(window, cx));
         assert!(bracket_matches(input, &mut cx).is_empty());
+    }
+
+    fn colored_brackets(
+        input: &Entity<EditorState>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(
+        Range<usize>,
+        crate::input::bracket_pair_colors::BracketColor,
+    )> {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(crate::input::bracket_pair_colors::UPDATE_DELAY);
+        cx.run_until_parked();
+        input.read_with(cx, |state, _| {
+            state
+                .colored_brackets(0..state.text.len())
+                .into_iter()
+                .map(|b| (b.range, b.color))
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_off_by_default_and_zero_work_when_off(cx: &mut TestAppContext) {
+        use crate::input::{
+            SyntaxContext, SyntaxContextProvider, bracket_pair_colors::BracketColor,
+        };
+        struct Counter(Rc<Cell<usize>>);
+        impl SyntaxContextProvider for Counter {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.set(self.0.get() + 1);
+                SyntaxContext::Code
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let queries = Rc::new(Cell::new(0));
+        input.update_in(&mut cx, |state, window, cx| {
+            // Disable match_brackets so only bracket_pair_colors could query the provider.
+            state.set_match_brackets(false, window, cx);
+            assert!(matches!(
+                state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_colors: false,
+                    bracket_pair_color_state: None,
+                    ..
+                }
+            ));
+            let builder_on = cx.new(|cx| EditorState::new(window, cx).bracket_pair_colors(true));
+            assert!(matches!(
+                builder_on.read(cx).mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_colors: true,
+                    ..
+                }
+            ));
+            set_test_syntax_provider(Rc::new(Counter(queries.clone())), cx);
+            window.activate_window();
+            state.focus(window, cx);
+        });
+
+        setup_cursors(&mut cx, input, "([{}])|");
+        input.update_in(&mut cx, |state, window, cx| {
+            state.replace_text_in_range(None, "()", window, cx);
+            state.apply_highlighter_fold_candidates(Vec::new(), cx);
+        });
+        assert!(colored_brackets(input, &mut cx).is_empty());
+        assert_eq!(queries.get(), 0, "no provider queries while off");
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: None,
+                    ..
+                }
+            ));
+        });
+
+        // Turning it on at runtime colors without needing another edit.
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_bracket_pair_colors(true, window, cx);
+        });
+        cx.run_until_parked();
+        let got = input.read_with(&cx, |state, _| {
+            state
+                .colored_brackets(0..state.text.len())
+                .into_iter()
+                .map(|b| (b.range, b.color))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            got,
+            vec![
+                (0..1, BracketColor::Nested(0)),
+                (1..2, BracketColor::Nested(1)),
+                (2..3, BracketColor::Nested(2)),
+                (3..4, BracketColor::Nested(2)),
+                (4..5, BracketColor::Nested(1)),
+                (5..6, BracketColor::Nested(0)),
+                (6..7, BracketColor::Nested(0)),
+                (7..8, BracketColor::Nested(0)),
+            ]
+        );
+        assert_ne!(queries.get(), 0);
+
+        // Turning it off clears state immediately and drops any pending task.
+        input.update_in(&mut cx, |state, window, cx| {
+            state.replace_text_in_range(None, "(", window, cx);
+        });
+        cx.run_until_parked();
+        queries.set(0);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_bracket_pair_colors(false, window, cx);
+            assert!(state.colored_brackets(0..state.text.len()).is_empty());
+            assert!(matches!(
+                state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: None,
+                    ..
+                }
+            ));
+        });
+        assert!(colored_brackets(input, &mut cx).is_empty());
+        assert_eq!(queries.get(), 0, "turning off cancelled pending task");
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_strings_comments_unmatched_and_highlighter(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::input::{
+            BracketPair, HighlightStyleResolver, InputEdit, InputHighlighter, SyntaxContext,
+            SyntaxContextProvider, bracket_pair_colors::BracketColor, set_language_config,
+        };
+        use std::cell::RefCell;
+
+        struct DynamicTree(Rc<RefCell<Option<Vec<(Range<usize>, SyntaxContext)>>>>);
+        impl InputHighlighter for DynamicTree {
+            fn language(&self) -> SharedString {
+                "dynamic".into()
+            }
+
+            fn update(
+                &mut self,
+                _: Option<InputEdit>,
+                _: &Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut Context<EditorState>,
+            ) {
+            }
+
+            fn styles(
+                &self,
+                range: &Range<usize>,
+                _: &dyn HighlightStyleResolver,
+            ) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
+                vec![(range.clone(), gpui::HighlightStyle::default())]
+            }
+
+            fn fold_ranges(&self, _: &Rope) -> Vec<crate::input::FoldRange> {
+                Vec::new()
+            }
+
+            fn syntax_contexts(
+                &self,
+                range: &Range<usize>,
+            ) -> Option<Vec<(Range<usize>, SyntaxContext)>> {
+                let contexts = self.0.borrow();
+                let contexts = contexts.as_ref()?;
+                Some(
+                    contexts
+                        .iter()
+                        .filter_map(|(r, ctx)| {
+                            let clipped = r.start.max(range.start)..r.end.min(range.end);
+                            (!clipped.is_empty()).then_some((clipped, *ctx))
+                        })
+                        .collect(),
+                )
+            }
+        }
+
+        struct CountingCode(Rc<Cell<usize>>);
+        impl SyntaxContextProvider for CountingCode {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.set(self.0.get() + 1);
+                SyntaxContext::Code
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let tree: Rc<RefCell<Option<Vec<(Range<usize>, SyntaxContext)>>>> =
+            Rc::new(RefCell::new(None));
+        let queries = Rc::new(Cell::new(0));
+
+        let install = |state: &mut EditorState,
+                       tree: &Rc<RefCell<Option<Vec<(Range<usize>, SyntaxContext)>>>>,
+                       cx: &mut Context<EditorState>| {
+            let tree = tree.clone();
+            state.set_highlighter_factory(
+                Rc::new(move |_| Some(Box::new(DynamicTree(tree.clone())))),
+                cx,
+            );
+        };
+
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            set_test_syntax_provider(Rc::new(CountingCode(queries.clone())), cx);
+            install(state, &tree, cx);
+        });
+
+        // `("(" /* ) */ )]` — byte indices:
+        // 0:`(`, 1..4:`"("`, 5..12:`/* ) */`, 13:`)`, 14:`]`
+        setup_cursors(&mut cx, input, r#"("(" /* ) */ )]|"#);
+        // Before the highlighter tree arrives, fallback provider says everything is Code.
+        let before_tree = colored_brackets(input, &mut cx);
+        assert_eq!(before_tree.len(), 5);
+        assert_ne!(queries.take(), 0);
+
+        // Background parse completes with string at 1..4 and comment at 5..12.
+        *tree.borrow_mut() = Some(vec![
+            (1..4, SyntaxContext::String),
+            (5..12, SyntaxContext::Comment),
+        ]);
+        input.update_in(&mut cx, |state, _, cx| {
+            state.apply_highlighter_fold_candidates(Vec::new(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (0..1, BracketColor::Nested(0)),
+                (13..14, BracketColor::Nested(0)),
+                (14..15, BracketColor::Unmatched),
+            ]
+        );
+        assert_eq!(queries.get(), 0, "highlighter answered without provider");
+
+        // Changing language config updates rules on next sync.
+        input.update_in(&mut cx, |state, window, cx| {
+            set_language_config(
+                "words",
+                LanguageConfig::default().brackets([BracketPair::new("begin", "end")]),
+                cx,
+            );
+            state.set_highlighter("words", cx);
+            state.set_value("begin begin end end", window, cx);
+        });
+        *tree.borrow_mut() = Some(Vec::new());
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (0..5, BracketColor::Nested(0)),
+                (6..11, BracketColor::Nested(1)),
+                (12..15, BracketColor::Nested(1)),
+                (16..19, BracketColor::Nested(0)),
+            ]
+        );
+
+        // Empty brackets config yields nothing.
+        input.update_in(&mut cx, |_, _, cx| {
+            set_language_config("words", LanguageConfig::default().brackets([]), cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(colored_brackets(input, &mut cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_invalidates_cache_when_language_provider_changes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::input::{
+            SyntaxContext, SyntaxContextProvider, bracket_pair_colors::BracketColor,
+        };
+
+        struct AllCode;
+        impl SyntaxContextProvider for AllCode {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                SyntaxContext::Code
+            }
+        }
+
+        struct FirstByteComment;
+        impl SyntaxContextProvider for FirstByteComment {
+            fn context_at(&self, _: &ropey::Rope, offset: usize) -> SyntaxContext {
+                if offset == 0 {
+                    SyntaxContext::Comment
+                } else {
+                    SyntaxContext::Code
+                }
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            set_test_syntax_provider(Rc::new(AllCode), cx);
+            state.set_value("()", window, cx);
+        });
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (0..1, BracketColor::Nested(0)),
+                (1..2, BracketColor::Nested(0)),
+            ]
+        );
+
+        // Replacing the provider with one that keeps the exact same brackets
+        // configuration but classifies byte 0 as a comment must invalidate
+        // the cached tokens.
+        input.update_in(&mut cx, |_, _, cx| {
+            set_test_syntax_provider(Rc::new(FirstByteComment), cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![(1..2, BracketColor::Unmatched)]
+        );
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_edits_above_visible_rows_debounce_and_limits(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::input::bracket_pair_colors::{BracketColor, UPDATE_DELAY};
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            window.activate_window();
+            state.focus(window, cx);
+        });
+
+        // Build a multi-chunk document (> 8 KB) so line 0 sits in chunk 0 and the
+        // tail sits in a later chunk strictly below it.
+        let filler = "let x = 1;\n".repeat(900); // ~9,900 bytes (> 2 chunks)
+        let tail = "fn tail() { let v = [1]; }\n";
+        let doc = format!("// top\n{filler}{tail}");
+        let tail_start = doc.len() - tail.len();
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value(doc, window, cx);
+        });
+        cx.run_until_parked();
+
+        let tail_colors = |cx: &mut VisualTestContext, offset_shift: isize| {
+            let start = (tail_start as isize + offset_shift) as usize;
+            input.read_with(cx, |state, _| {
+                state
+                    .colored_brackets(start..state.text.len())
+                    .into_iter()
+                    .map(|b| (b.range.start - start, b.color))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // Initially top has no open brace, so tail's `()` and `{}` are at depth 0, `[]` at depth 1.
+        assert_eq!(
+            tail_colors(&mut cx, 0),
+            vec![
+                (7, BracketColor::Nested(0)),  // `(`
+                (8, BracketColor::Nested(0)),  // `)`
+                (10, BracketColor::Nested(0)), // `{`
+                (20, BracketColor::Nested(1)), // `[`
+                (22, BracketColor::Nested(1)), // `]`
+                (25, BracketColor::Nested(0)), // `}`
+            ]
+        );
+
+        // Insert `{` at byte 0 (well above the tail chunk!).
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(0..0, cx);
+            state.replace_text_in_range(None, "{", window, cx);
+        });
+        cx.run_until_parked();
+        // Before UPDATE_DELAY elapses, the cached visible brackets shifted cleanly
+        // without re-lexing on the typing path.
+        assert_eq!(
+            tail_colors(&mut cx, 1),
+            vec![
+                (7, BracketColor::Nested(0)),
+                (8, BracketColor::Nested(0)),
+                (10, BracketColor::Nested(0)),
+                (20, BracketColor::Nested(1)),
+                (22, BracketColor::Nested(1)),
+                (25, BracketColor::Nested(0)),
+            ]
+        );
+
+        // After UPDATE_DELAY, chunk 0 re-lexes and shifts the tail's nesting depth by +1!
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(
+            tail_colors(&mut cx, 1),
+            vec![
+                (7, BracketColor::Nested(1)),
+                (8, BracketColor::Nested(1)),
+                (10, BracketColor::Nested(1)),
+                (20, BracketColor::Nested(2)),
+                (22, BracketColor::Nested(2)),
+                (25, BracketColor::Nested(1)),
+            ]
+        );
+
+        // Deleting that `{` at byte 0 restores the tail's nesting depth back to 0/1.
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(0..1, cx);
+            state.replace_text_in_range(None, "", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(
+            tail_colors(&mut cx, 0),
+            vec![
+                (7, BracketColor::Nested(0)),
+                (8, BracketColor::Nested(0)),
+                (10, BracketColor::Nested(0)),
+                (20, BracketColor::Nested(1)),
+                (22, BracketColor::Nested(1)),
+                (25, BracketColor::Nested(0)),
+            ]
+        );
+
+        // Masked state suppresses bracket pair styles, and documents above
+        // MAX_DOCUMENT_BYTES are skipped cleanly and recover when shrunk.
+        input.update_in(&mut cx, |state, _, _| {
+            state.masked = true;
+            assert!(
+                state
+                    .bracket_pair_highlight_styles(&[0..state.text.len()])
+                    .is_empty()
+            );
+            state.masked = false;
+        });
+
+        let oversized = "()".repeat(crate::input::bracket_pair_colors::MAX_DOCUMENT_BYTES / 2 + 1);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value(oversized, window, cx);
+        });
+        assert!(colored_brackets(input, &mut cx).is_empty());
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: None,
+                    ..
+                }
+            ));
+        });
+
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value("([])", window, cx);
+        });
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (0..1, BracketColor::Nested(0)),
+                (1..2, BracketColor::Nested(1)),
+                (2..3, BracketColor::Nested(1)),
+                (3..4, BracketColor::Nested(0)),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_stops_when_provider_is_late(cx: &mut TestAppContext) {
+        use crate::input::{SyntaxContext, SyntaxContextProvider};
+
+        struct Slow(gpui::BackgroundExecutor, Rc<Cell<u64>>);
+        impl SyntaxContextProvider for Slow {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.advance_clock(Duration::from_millis(self.1.get()));
+                SyntaxContext::Code
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let slow = Slow(cx.executor(), Rc::new(Cell::new(5)));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            set_test_syntax_provider(Rc::new(slow), cx);
+        });
+        setup_cursors(&mut cx, input, "([{}])|");
+        // Provider exceeds LEX_BUDGET (4 ms) on the first chunk; gives up without spinning.
+        assert!(colored_brackets(input, &mut cx).is_empty());
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                &state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: Some(bp),
+                    ..
+                } if bp.task.is_none()
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_closing_multiline_comment_in_later_chunk_invalidates_earlier_chunks(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::input::{
+            HighlightStyleResolver, InputEdit, InputHighlighter, SyntaxContext,
+            bracket_pair_colors::{BracketColor, UPDATE_DELAY},
+        };
+        use std::cell::RefCell;
+
+        struct DynamicTree(Rc<RefCell<Vec<(Range<usize>, SyntaxContext)>>>);
+        impl InputHighlighter for DynamicTree {
+            fn language(&self) -> SharedString {
+                "rust".into()
+            }
+
+            fn update(
+                &mut self,
+                _: Option<InputEdit>,
+                _: &Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut Context<EditorState>,
+            ) {
+            }
+
+            fn styles(
+                &self,
+                range: &Range<usize>,
+                _: &dyn HighlightStyleResolver,
+            ) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
+                vec![(range.clone(), gpui::HighlightStyle::default())]
+            }
+
+            fn fold_ranges(&self, _: &Rope) -> Vec<crate::input::FoldRange> {
+                Vec::new()
+            }
+
+            fn syntax_contexts(
+                &self,
+                range: &Range<usize>,
+            ) -> Option<Vec<(Range<usize>, SyntaxContext)>> {
+                let contexts = self.0.borrow();
+                Some(
+                    contexts
+                        .iter()
+                        .filter_map(|(r, ctx)| {
+                            let clipped = r.start.max(range.start)..r.end.min(range.end);
+                            (!clipped.is_empty()).then_some((clipped, *ctx))
+                        })
+                        .collect(),
+                )
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let tree: Rc<RefCell<Vec<(Range<usize>, SyntaxContext)>>> = Rc::new(RefCell::new(vec![]));
+        let tree_for_factory = tree.clone();
+
+        // Multi-chunk document (> 8 KiB) matching tree-sitter-rust on an unclosed `/*`.
+        let header = "fn main() {\n    /*\n    call(123);\n";
+        let comment_start = header.find("/*").unwrap();
+        let call_open = header.find("(123)").unwrap();
+        let call_close = call_open + 4;
+        let body = "    let x = 1;\n".repeat(550);
+        let doc = format!("{header}{body}");
+
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            state.set_highlighter_factory(
+                Rc::new(move |_| Some(Box::new(DynamicTree(tree_for_factory.clone())))),
+                cx,
+            );
+            state.set_highlighter("rust", cx);
+            state.set_value(doc, window, cx);
+        });
+        cx.run_until_parked();
+
+        let header_brackets = |cx: &mut VisualTestContext| {
+            input.read_with(cx, |state, _| {
+                state
+                    .colored_brackets(0..header.len())
+                    .into_iter()
+                    .map(|b| (b.range, b.color))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // Before `*/` is typed, `/*` is unclosed so `call(123)` is in Code and colored.
+        assert!(
+            header_brackets(&mut cx)
+                .iter()
+                .any(|(r, c)| *r == (call_open..call_open + 1) && *c == BracketColor::Nested(1)),
+            "call(123) should be colored before block comment is closed"
+        );
+
+        // Append `*/\n}\n` in the last chunk. Advance UPDATE_DELAY first so the
+        // edited chunk lexes against the stale tree (clearing `dirty` while
+        // keeping `tree_stale = true`), then deliver the background parse tree.
+        let eof = input.read_with(&cx, |state, _| state.text.len());
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(eof..eof, cx);
+            state.replace_text_in_range(None, "*/\n}\n", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+
+        // Background parse finishes: `comment_start..eof + 2` is now a block comment.
+        *tree.borrow_mut() = vec![(comment_start..eof + 2, SyntaxContext::Comment)];
+        input.update_in(&mut cx, |state, _, cx| {
+            state.apply_highlighter_fold_candidates(Vec::new(), cx);
+        });
+        cx.run_until_parked();
+
+        let after_close = header_brackets(&mut cx);
+        assert!(
+            !after_close.iter().any(
+                |(r, _)| *r == (call_open..call_open + 1) || *r == (call_close..call_close + 1)
+            ),
+            "call(123) in chunk 0 must not remain colored once `*/` closes the block comment in a later chunk: {after_close:?}"
+        );
+
+        // Deleting `*/` in the last chunk (with synchronous tree update) must
+        // propagate backward and restore coloring on `call(123)` in chunk 0.
+        *tree.borrow_mut() = Vec::new();
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(eof..eof + 2, cx);
+            state.replace_text_in_range(None, "", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+
+        let after_reopen = header_brackets(&mut cx);
+        assert!(
+            after_reopen
+                .iter()
+                .any(|(r, c)| *r == (call_open..call_open + 1) && *c == BracketColor::Nested(1)),
+            "call(123) in chunk 0 must regain color once `*/` is deleted in a later chunk: {after_reopen:?}"
+        );
+
+        // Multi-line string closing delimiter across chunks behaves symmetrically.
+        let str_header = "let s = \"hello (1)\n";
+        let str_start = str_header.find('"').unwrap();
+        let str_open = str_header.find("(1)").unwrap();
+        let str_doc = format!("{str_header}{body}");
+        *tree.borrow_mut() = Vec::new();
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value(str_doc, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            input
+                .read_with(&cx, |state, _| state.colored_brackets(0..str_header.len()))
+                .iter()
+                .any(|b| b.range == (str_open..str_open + 1)),
+            "(1) should be colored while multi-line string is unclosed"
+        );
+
+        let str_eof = input.read_with(&cx, |state, _| state.text.len());
+        *tree.borrow_mut() = vec![(str_start..str_eof + 1, SyntaxContext::String)];
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(str_eof..str_eof, cx);
+            state.replace_text_in_range(None, "\";\n", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+        assert!(
+            input
+                .read_with(&cx, |state, _| state.colored_brackets(0..str_header.len()))
+                .is_empty(),
+            "(1) in chunk 0 must clear once closing quote is typed in a later chunk"
+        );
+
+        // Removing the outer closer changes the last boundary to code. The
+        // first boundary remains inside the nested comment in both trees.
+        let body = "    let x = 1;\n".repeat(300);
+        let doc = format!("/* (1) /* inner\n{body}*/\n{body}*/");
+        let inner = doc.find("/* inner").unwrap()..doc.find("*/").unwrap() + 2;
+        let closer = doc.len() - 2;
+        *tree.borrow_mut() = vec![(0..doc.len(), SyntaxContext::Comment)];
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value(doc, window, cx);
+        });
+        assert!(colored_brackets(input, &mut cx).is_empty());
+
+        *tree.borrow_mut() = vec![(inner, SyntaxContext::Comment)];
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(closer..closer + 2, cx);
+            state.replace_text_in_range(None, "", window, cx);
+        });
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (3..4, BracketColor::Nested(0)),
+                (5..6, BracketColor::Nested(0)),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_defers_chunk_partitioning_out_of_prepaint(cx: &mut TestAppContext) {
+        use crate::input::bracket_pair_colors::BracketColor;
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let doc = format!("({})\n", "a".repeat(20_000));
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            state.set_value(doc.clone(), window, cx);
+        });
+
+        // Draw once without draining spawned tasks: prepaint schedules the async
+        // task instead of partitioning chunks synchronously on the layout path.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                &state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: Some(bp),
+                    ..
+                } if bp.chunks_is_empty() && bp.task.is_some()
+            ));
+        });
+
+        // Draining the async task partitions chunks and resolves colors.
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                &state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: Some(bp),
+                    ..
+                } if !bp.chunks_is_empty()
+            ));
+            let colored: Vec<(Range<usize>, BracketColor)> = state
+                .colored_brackets(0..state.text.len())
+                .into_iter()
+                .map(|b| (b.range, b.color))
+                .collect();
+            assert_eq!(
+                colored,
+                vec![
+                    (0..1, BracketColor::Nested(0)),
+                    (doc.len() - 2..doc.len() - 1, BracketColor::Nested(0)),
+                ]
+            );
+        });
     }
 
     #[gpui::test]
