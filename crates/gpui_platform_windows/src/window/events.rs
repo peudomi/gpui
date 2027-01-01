@@ -223,9 +223,11 @@ impl WindowsWindowInner {
         // Don't resize the renderer when the window is minimized, but record that it was minimized so
         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
         if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
-                .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+            // Windows can repeat this message while the window is minimized. The
+            // callback is already saved then, so don't overwrite it with `None`.
+            if let Some(request_frame) = self.state.callbacks.request_frame.take() {
+                self.state.restore_from_minimized.set(Some(request_frame));
+            }
             return Some(0);
         }
 
@@ -1188,6 +1190,8 @@ impl WindowsWindowInner {
     // messages), so report the change after that update completes.
     fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
         self.state.display.set(display);
+        // The new display's vsync worker may have scanned before the window moved there.
+        self.wake_vsync_if_shown();
         let this = self.clone();
         self.resources
             .executor

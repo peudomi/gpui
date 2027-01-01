@@ -8,8 +8,9 @@ use crate::{
     Bounds, Capslock, DispatchEventResult, DisplayId, DrawOutcome, ForegroundExecutor,
     FrameRequestSource, GpuSpecs, HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowParams, WindowVisibility, platform::with_callback,
+    RequestFrameOptions, Scene, Size, TextInputConfiguration, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowParams, WindowVisibility,
+    platform::with_callback,
 };
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
@@ -266,6 +267,8 @@ impl PlatformWindow for HeadlessWindow {
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.state.borrow_mut().input_handler.take()
     }
+
+    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
 
     fn prompt(
         &self,

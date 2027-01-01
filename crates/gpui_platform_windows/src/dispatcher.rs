@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     ffi::c_void,
     ptr::NonNull,
     sync::{
@@ -20,7 +21,7 @@ use windows::Win32::{
         TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY, TP_CALLBACK_PRIORITY_HIGH,
         TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL, TrySubmitThreadpoolCallback,
     },
-    UI::WindowsAndMessaging::PostMessageW,
+    UI::WindowsAndMessaging::{PostMessageW, PostQuitMessage},
 };
 
 use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
@@ -35,6 +36,8 @@ pub(crate) struct ForegroundQueue {
     session: ForegroundSession<Coalesced>,
     executor: ForegroundExecutor,
     dispatcher: Arc<WindowsDispatcher>,
+    /// Set from posting `WM_QUIT` until the message loop has received it.
+    quit_posted: Cell<bool>,
 }
 
 impl ForegroundQueue {
@@ -54,6 +57,33 @@ impl ForegroundQueue {
             session,
             executor,
             dispatcher,
+            quit_posted: Cell::new(false),
+        }
+    }
+
+    /// Ends the message loop, even if foreground tasks never pause.
+    ///
+    /// `GetMessageW` returns `WM_QUIT` only when no posted message is left, so tasks that
+    /// outlast their slice wait for [`Self::resume_after_quit`] instead of posting a wake.
+    pub(crate) fn post_quit(&self) {
+        self.quit_posted.set(true);
+        // SAFETY: Posts a message without a payload to the calling thread.
+        unsafe { PostQuitMessage(0) };
+    }
+
+    /// Posts `WM_QUIT` again if the message loop hasn't received it yet, as a native modal
+    /// loop could have removed it. Windows keeps at most one `WM_QUIT` per thread.
+    pub(crate) fn repeat_quit(&self) {
+        if self.quit_posted.get() {
+            // SAFETY: Posts a message without a payload to the calling thread.
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
+    /// Lets tasks that were held back for `WM_QUIT` continue during shutdown.
+    pub(crate) fn resume_after_quit(&self) {
+        if self.quit_posted.take() {
+            self.session.rearm_or_wake();
         }
     }
 
@@ -96,7 +126,9 @@ impl ForegroundQueue {
 
         log::debug!("foreground task timeout reached");
         pump_events();
-        self.session.rearm_or_wake();
+        if !self.quit_posted.get() {
+            self.session.rearm_or_wake();
+        }
     }
 
     fn run_next_turn(&self, after_empty_pop: &mut Option<impl FnOnce()>) -> bool {
@@ -115,8 +147,10 @@ impl ForegroundQueue {
     }
 
     /// The size/move timer does not consume the posted wake or own its flag.
-    pub(crate) fn drain_during_resize(&self) {
-        while self.session.turn() {}
+    /// Turns left over after `budget` wait for that wake or the next timer message.
+    pub(crate) fn drain_during_resize(&self, budget: Duration) {
+        let start = Instant::now();
+        while start.elapsed() < budget && self.session.turn() {}
     }
 }
 

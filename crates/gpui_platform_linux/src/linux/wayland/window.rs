@@ -18,6 +18,7 @@ use wayland_client::{
     protocol::{wl_callback, wl_output, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentHint;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_popup;
@@ -32,7 +33,10 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{
-    display::WaylandDisplay, serial::SerialKind, toplevel_icon::set_toplevel_icon,
+    client::{ImeState, content_hint},
+    display::WaylandDisplay,
+    serial::SerialKind,
+    toplevel_icon::set_toplevel_icon,
 };
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
@@ -41,9 +45,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -126,6 +130,7 @@ pub(super) struct WaylandWindowState {
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
+    content_hint: ContentHint,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
@@ -693,6 +698,7 @@ impl WaylandWindowState {
             bounds,
             scale: 1.0,
             input_handler: None,
+            content_hint: ContentHint::None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
@@ -1012,7 +1018,7 @@ impl WaylandWindowStatePtr {
             signal_at,
             signal_source,
         });
-        self.update_ime_enabled();
+        self.update_ime_state();
         drop(callbacks);
 
         self.complete_frame();
@@ -1125,13 +1131,14 @@ impl WaylandWindowStatePtr {
         self.schedule_frame();
     }
 
-    fn update_ime_enabled(&self) {
+    fn update_ime_state(&self) {
         let mut state = self.state.borrow_mut();
         if !state.active {
             return;
         }
         let client = state.client.clone();
-        let ime_enabled = if let Some(mut input_handler) = state.input_handler.take() {
+        let content_hint = state.content_hint;
+        let accepts_text_input = if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
             let accepts_text_input = input_handler.query_accepts_text_input();
             self.state.borrow_mut().input_handler = Some(input_handler);
@@ -1140,15 +1147,11 @@ impl WaylandWindowStatePtr {
             drop(state);
             false
         };
-        if Some(ime_enabled) == client.ime_enabled() {
-            return;
-        }
-
-        if ime_enabled {
-            client.enable_ime();
+        client.update_ime_state(if accepts_text_input {
+            ImeState::Enabled(content_hint)
         } else {
-            client.disable_ime();
-        }
+            ImeState::Disabled
+        });
     }
 
     pub(crate) fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
@@ -1511,6 +1514,10 @@ impl WaylandWindowStatePtr {
             ime.dispatch(&mut input_handler);
             self.state.borrow_mut().input_handler = Some(input_handler);
         }
+    }
+
+    pub(super) fn content_hint(&self) -> ContentHint {
+        self.state.borrow().content_hint
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<Pixels>> {
@@ -1891,6 +1898,12 @@ impl PlatformWindow for WaylandWindow {
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.borrow_mut().input_handler.take()
+    }
+
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+        // `update_ime_state` sends this after the frame, once it knows whether the
+        // focused region accepts text.
+        self.borrow_mut().content_hint = content_hint(&configuration);
     }
 
     fn prompt(

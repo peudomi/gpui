@@ -7,18 +7,20 @@ use std::{
     },
 };
 
-use gpui::{FrameRequestSource, PlatformFrameSignal};
+use gpui::{DisplayId, FrameRequestSource, PlatformFrameSignal};
 use gpui_util::ResultExt;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
+    Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow, RDW_INVALIDATE, RedrawWindow},
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW},
 };
 
+use crate::display::WindowsDisplay;
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
+use crate::vsync::FrameClock;
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{WindowsWindowInner, is_cloaked, is_shown_and_not_minimized};
 use crate::wrapper::SafeHwnd;
@@ -36,6 +38,7 @@ impl WindowRegistry {
             windows: RefCell::default(),
             vsync: Arc::new(VsyncWindows {
                 windows: RwLock::default(),
+                slow_displays: RwLock::default(),
                 validation_number,
             }),
         })
@@ -146,8 +149,28 @@ impl WindowRegistry {
         }
     }
 
+    /// Sets which displays pace the windows on them. The caller runs a vsync
+    /// worker for each. The compositor paces windows on all other displays.
+    pub(crate) fn set_slow_displays(&self, displays: SmallVec<[DisplayId; 2]>) {
+        *self.vsync.slow_displays.write() = displays;
+    }
+
     pub(crate) fn vsync_windows(&self) -> std::sync::Weak<VsyncWindows> {
         Arc::downgrade(&self.vsync)
+    }
+}
+
+fn clock_for_window(hwnd: HWND, slow_displays: &[DisplayId]) -> FrameClock {
+    if slow_displays.is_empty() {
+        return FrameClock::Compositor;
+    }
+    // SAFETY: This queries the HWND without retaining it.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let display = WindowsDisplay::display_id_for_monitor(monitor);
+    if slow_displays.contains(&display) {
+        FrameClock::Display(display)
+    } else {
+        FrameClock::Compositor
     }
 }
 
@@ -169,6 +192,7 @@ fn thread_windows() -> Option<Vec<HWND>> {
 /// waits for that use to finish before the UI thread can destroy the HWND.
 pub(crate) struct VsyncWindows {
     windows: RwLock<SmallVec<[VsyncWindow; 4]>>,
+    slow_displays: RwLock<SmallVec<[DisplayId; 2]>>,
     validation_number: usize,
 }
 
@@ -188,17 +212,18 @@ impl VsyncWindows {
             .any(|window| window.handle.as_raw() == hwnd)
     }
 
-    /// Invalidate each presentable window that requested a frame or just
-    /// became presentable. Return whether any window needs the compositor
-    /// clock: an invalidated window may request another frame, and a visible,
-    /// cloaked window can uncloak without a window message.
+    /// Invalidate each presentable window on this clock that requested a frame
+    /// or just became presentable. Return whether any window needs the clock:
+    /// an invalidated window may request another frame, and a visible, cloaked
+    /// window can uncloak without a window message.
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
+        clock: FrameClock,
         signal_at: Option<gpui::Instant>,
         signal_source: FrameRequestSource,
     ) -> bool {
-        self.request_frames_with(worker, signal_at, signal_source, |hwnd| {
+        self.request_frames_with(worker, clock, signal_at, signal_source, |hwnd| {
             // SAFETY: The HWND remains registered and invalidation does not force synchronous paint.
             unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) }.ok()
         })
@@ -207,6 +232,7 @@ impl VsyncWindows {
     pub(super) fn request_frames_with(
         &self,
         worker: &VsyncWorker,
+        clock: FrameClock,
         signal_at: Option<gpui::Instant>,
         signal_source: FrameRequestSource,
         mut invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
@@ -216,9 +242,13 @@ impl VsyncWindows {
         if worker.is_stopped() {
             return false;
         }
+        let slow_displays = self.slow_displays.read();
         let mut needs_vsync = false;
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
+            if clock_for_window(hwnd, &slow_displays) != clock {
+                continue;
+            }
             let shown = is_shown_and_not_minimized(hwnd);
             let presentable = shown && !is_cloaked(hwnd);
             let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);

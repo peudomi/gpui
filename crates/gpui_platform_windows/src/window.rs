@@ -1477,6 +1477,10 @@ impl PlatformWindow for WindowsWindow {
         true
     }
 
+    // IMM32 has no equivalent. Input scopes describe the kind of content, not
+    // which assistance to offer for it.
+    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
+
     fn prompt(
         &self,
         level: PromptLevel,
@@ -3016,7 +3020,7 @@ mod tests {
 
     #[test]
     fn a_hidden_window_does_not_require_vsync() -> anyhow::Result<()> {
-        use crate::vsync_worker::VsyncWorker;
+        use crate::{vsync::FrameClock, vsync_worker::VsyncWorker};
         use gpui::{FrameRequestSource, WindowBounds};
         use std::rc::Rc;
 
@@ -3030,8 +3034,12 @@ mod tests {
                 let vsync = window.resources.registry.vsync_windows().upgrade().unwrap();
                 let worker = VsyncWorker::default();
                 anyhow::ensure!(vsync.contains(hwnd));
-                let needs_vsync =
-                    vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
+                let needs_vsync = vsync.request_frames(
+                    &worker,
+                    FrameClock::Compositor,
+                    None,
+                    FrameRequestSource::LocalSchedule,
+                );
                 anyhow::ensure!(!needs_vsync);
                 Ok(())
             },
@@ -3102,6 +3110,77 @@ mod tests {
     }
 
     #[test]
+    fn a_window_on_a_slow_display_follows_that_display() -> anyhow::Result<()> {
+        use crate::{display::WindowsDisplay, vsync::FrameClock};
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let registry = &platform.window_for_test(hwnd).unwrap().resources.registry;
+                // SAFETY: The test owns this live HWND.
+                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let display = WindowsDisplay::display_id_for_monitor(monitor);
+                let elsewhere = gpui::DisplayId::new(u64::from(display).wrapping_add(1));
+
+                registry.set_slow_displays([display].into_iter().collect());
+                handle.update(cx, |_, window, _| window.refresh())?;
+                for clock in [FrameClock::Compositor, FrameClock::Display(elsewhere)] {
+                    anyhow::ensure!(
+                        !request_frames_on(&vsync, &worker, clock) && !is_invalidated(hwnd),
+                        "{clock:?} paced a window on another display"
+                    );
+                }
+                anyhow::ensure!(
+                    request_frames_on(&vsync, &worker, FrameClock::Display(display))
+                        && is_invalidated(hwnd),
+                    "the window's own display did not pace it"
+                );
+                paint(hwnd)?;
+
+                registry.set_slow_displays([elsewhere].into_iter().collect());
+                handle.update(cx, |_, window, _| window.refresh())?;
+                anyhow::ensure!(
+                    request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                    "the compositor did not pace a window on a fast display"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_window_changing_displays_wakes_vsync() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_DISPLAYCHANGE};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, _) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let woken = worker.woken_by(|| {
+                    // SAFETY: The test owns this live HWND, and the message carries no pointers.
+                    unsafe { SendMessageW(hwnd, WM_DISPLAYCHANGE, None, None) };
+                });
+                anyhow::ensure!(woken, "the new display's worker could miss a frame request");
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn a_presentation_without_a_redraw_requests_one_more_frame() -> anyhow::Result<()> {
         use gpui::{RequestFrameOptions, WindowBounds};
         use std::rc::Rc;
@@ -3153,6 +3232,7 @@ mod tests {
                 let mut attempted = None;
                 let active = vsync.request_frames_with(
                     &worker,
+                    crate::vsync::FrameClock::Compositor,
                     None,
                     FrameRequestSource::LocalSchedule,
                     |target| {
@@ -3894,6 +3974,95 @@ mod tests {
                 Ok(())
             },
         )?
+    }
+
+    #[test]
+    fn repeated_minimize_messages_keep_the_frame_callback() -> anyhow::Result<()> {
+        use super::{LPARAM, SendMessageW, WPARAM};
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SIZE_MINIMIZED, SIZE_RESTORED, WM_PAINT, WM_SIZE,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let frames = Rc::new(Cell::new(0));
+                inner.state.callbacks.request_frame.set(Some(Box::new({
+                    let frames = frames.clone();
+                    move |_| frames.update(|count| count + 1)
+                })));
+                let frames_after = |size_type: u32| {
+                    // SAFETY: The scalar size and paint messages target this thread's live window.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_SIZE,
+                            Some(WPARAM(size_type as usize)),
+                            Some(LPARAM(0)),
+                        );
+                        SendMessageW(hwnd, WM_PAINT, None, None);
+                    }
+                    frames.take()
+                };
+                let drawn = [SIZE_MINIMIZED, SIZE_MINIMIZED, SIZE_RESTORED].map(frames_after);
+                anyhow::ensure!(
+                    drawn == [0, 0, 1],
+                    "frames drawn after minimizing twice and restoring: {drawn:?}"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    /// Dragging a window runs a modal loop in Windows, where a timer gives foreground tasks turns.
+    #[test]
+    fn a_yielding_task_lets_the_resize_loop_continue() -> anyhow::Result<()> {
+        use super::SendMessageW;
+        use gpui::WindowBounds;
+        use std::{future::poll_fn, rc::Rc, task::Poll};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, MSG, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_TIMER,
+        };
+
+        // Ends the task, so that draining forever fails the test instead of hanging it.
+        const GIVE_UP: usize = 1_000_000;
+
+        inspect_window(WindowBounds::Windowed, None, async move |cx, hwnd, _| {
+            let polls = Rc::new(Cell::new(0));
+            let yielding = cx.foreground_executor().spawn(poll_fn({
+                let polls = polls.clone();
+                move |cx| {
+                    if polls.get() == GIVE_UP {
+                        return Poll::Ready(());
+                    }
+                    polls.set(polls.get() + 1);
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }));
+            // SAFETY: The messages carry no payload and target this thread's live window. Only
+            // entering the modal loop starts a timer on it, which posts the message to wait for.
+            unsafe {
+                SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
+                let mut timer = MSG::default();
+                let received = GetMessageW(&mut timer, Some(hwnd), WM_TIMER, WM_TIMER);
+                anyhow::ensure!(received.0 == 1, "waiting for the timer: {received:?}");
+                DispatchMessageW(&timer);
+                SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
+            }
+            anyhow::ensure!(polls.get() > 0, "the timer gave the task no turn");
+            anyhow::ensure!(
+                !yielding.is_ready(),
+                "the resize loop was blocked until the task stopped yielding"
+            );
+            Ok(())
+        })?
     }
 
     #[test]
@@ -5764,7 +5933,15 @@ mod tests {
         vsync: &super::registry::VsyncWindows,
         worker: &crate::vsync_worker::VsyncWorker,
     ) -> bool {
-        vsync.request_frames(worker, None, gpui::FrameRequestSource::LocalSchedule)
+        request_frames_on(vsync, worker, crate::vsync::FrameClock::Compositor)
+    }
+
+    fn request_frames_on(
+        vsync: &super::registry::VsyncWindows,
+        worker: &crate::vsync_worker::VsyncWorker,
+        clock: crate::vsync::FrameClock,
+    ) -> bool {
+        vsync.request_frames(worker, clock, None, gpui::FrameRequestSource::LocalSchedule)
     }
 
     /// Delivers `WM_PAINT` now if the window is invalid.

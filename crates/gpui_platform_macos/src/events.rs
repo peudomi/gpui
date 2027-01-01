@@ -475,6 +475,20 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
                 key_char = Some(chars_for_modified_key(native_event.keyCode(), mods));
             }
 
+            // Some layouts type characters with Control+Option, such as the comma
+            // on the Russian and Ukrainian layouts. Native text views insert the
+            // characters AppKit reports for such a press when no shortcut takes it.
+            if control && alt && !command && !function {
+                // SAFETY: `characters` returns an NSString or nil for a key event.
+                let typed = unsafe {
+                    let typed: *mut AnyObject = msg_send![native_event, characters];
+                    typed.to_str().to_string()
+                };
+                if !typed.is_empty() && !typed.chars().any(char::is_control) {
+                    key_char = Some(typed);
+                }
+            }
+
             if shift
                 && chars_ignoring_modifiers
                     .chars()

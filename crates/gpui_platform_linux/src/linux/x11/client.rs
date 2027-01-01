@@ -1878,6 +1878,15 @@ impl X11Client {
             .log_with_level(log::Level::Debug)
     }
 
+    /// Blocks like [`Self::read_clipboard`] and returns a ready task.
+    pub(crate) fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+        preferences: &gpui::ClipboardImagePreferences,
+    ) -> gpui::Task<Result<Option<gpui::ClipboardItem>, gpui::ClipboardReadError>> {
+        gpui::Task::ready(Ok(self.read_clipboard(kind, preferences)))
+    }
+
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         let state = self.0.borrow();
         state.keyboard_focused_window.and_then(|focused_window| {

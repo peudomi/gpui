@@ -32,7 +32,32 @@ impl ImageFrame {
 }
 
 impl RenderImage {
-    /// Create an image from `image` frames whose channels are already in BGRA order.
+    /// Creates a still image from an RGBA buffer, converting it to BGRA in place.
+    /// Returns an error if either dimension is zero.
+    ///
+    /// ```
+    /// use gpui::RenderImage;
+    /// use image::{Rgba, RgbaImage};
+    ///
+    /// let red = RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255]));
+    /// let image = RenderImage::from_rgba(red)?;
+    /// assert_eq!(image.as_bytes(0).unwrap(), [0, 0, 255, 255]);
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn from_rgba(buffer: RgbaImage) -> Result<Self> {
+        Ok(Self::from_frames([ImageFrame::from_rgba(
+            buffer,
+            Duration::ZERO,
+        )?]))
+    }
+
+    /// Create an image from frames whose channels are already in BGRA order.
+    ///
+    /// Although [`Frame`] stores an [`RgbaImage`], this constructor uses its bytes
+    /// unchanged. Passing RGBA pixels swaps red and blue when rendered. For RGBA
+    /// input, use [`Self::from_rgba`] for a still image or [`ImageFrame::from_rgba`]
+    /// with [`Self::from_frames`] for an animation.
+    ///
     /// Frames with zero width or height are skipped, since they would produce
     /// NaN or infinite bounds when painted.
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
@@ -211,8 +236,7 @@ fn decode_static_image(
     let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
     image.apply_orientation(orientation);
 
-    let frame = ImageFrame::from_rgba(image.into_rgba8(), Duration::ZERO)?;
-    Ok(RenderImage::from_frames([frame]))
+    RenderImage::from_rgba(image.into_rgba8())
 }
 
 fn decode_animated_frames<'a>(
@@ -356,6 +380,16 @@ mod tests {
             panic!("expected a decoder-independent cache error");
         };
         assert!(error.is::<image::ImageError>());
+    }
+
+    #[test]
+    fn render_image_from_rgba_converts_a_still_image() {
+        let buffer = RgbaImage::from_pixel(1, 1, Rgba([255, 32, 0, 128]));
+        let image = RenderImage::from_rgba(buffer).unwrap();
+        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.frame_duration(0), Duration::ZERO);
+        assert_eq!(image.as_bytes(0).unwrap(), [0, 32, 255, 128]);
+        assert!(RenderImage::from_rgba(RgbaImage::new(0, 1)).is_err());
     }
 
     #[test]

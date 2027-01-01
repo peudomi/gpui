@@ -3,6 +3,7 @@ cfg_select! {
         use gpui_macros::platform_test as test;
         use runner::NativeTest;
         mod driver;
+        mod file_drop;
         mod macos;
         mod menu;
         mod input;

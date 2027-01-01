@@ -290,6 +290,21 @@ impl BoundsLanes {
         mask
     }
 
+    /// Returns a bit per slot, including unused slots, set when the slot contains
+    /// `inner`.
+    #[inline(always)]
+    fn containment_mask(&self, inner: &NodeBounds) -> u8 {
+        let mut mask = 0u8;
+        for slot in 0..PAGE_CAPACITY {
+            let contains = (self.min_x[slot] <= inner.min_x)
+                & (inner.max_x <= self.max_x[slot])
+                & (self.min_y[slot] <= inner.min_y)
+                & (inner.max_y <= self.max_y[slot]);
+            mask |= (contains as u8) << slot;
+        }
+        mask
+    }
+
     #[inline(always)]
     fn slot_contains(&self, slot: usize, inner: &NodeBounds) -> bool {
         self.min_x[slot] <= inner.min_x
@@ -300,10 +315,10 @@ impl BoundsLanes {
 
     #[inline(always)]
     fn is_contained_by(&self, slot: usize, outer: &NodeBounds) -> bool {
-        outer.min_x <= self.min_x[slot]
-            && self.max_x[slot] <= outer.max_x
-            && outer.min_y <= self.min_y[slot]
-            && self.max_y[slot] <= outer.max_y
+        (outer.min_x <= self.min_x[slot])
+            & (self.max_x[slot] <= outer.max_x)
+            & (outer.min_y <= self.min_y[slot])
+            & (self.max_y[slot] <= outer.max_y)
     }
 }
 
@@ -355,11 +370,22 @@ impl<Child: Copy + Default> Page<Child> {
         self.keys[self.len() - 1]
     }
 
+    /// A bit per used slot.
+    #[inline(always)]
+    fn used_slots(&self) -> u8 {
+        ((1u16 << self.len) - 1) as u8
+    }
+
+    /// Bits of the slots that contain `inner`, excluding unused slots.
+    #[inline(always)]
+    fn containment_mask(&self, inner: &NodeBounds) -> u8 {
+        self.lanes.containment_mask(inner) & self.used_slots()
+    }
+
     /// Bits of the slots that `query` intersects, excluding unused slots.
     #[inline(always)]
     fn intersection_mask(&self, query: &NodeBounds) -> u8 {
-        let used_slots = ((1u16 << self.len) - 1) as u8;
-        self.lanes.intersection_mask(query) & used_slots
+        self.lanes.intersection_mask(query) & self.used_slots()
     }
 
     fn entry(&self, slot: usize) -> Entry<Child> {
@@ -468,8 +494,13 @@ impl LeafPage {
     /// Best effort: other pages aren't checked and only the first match is
     /// replaced, so redundant bounds can remain.
     fn subsumed_slot(&self, bounds: &NodeBounds, key: Key) -> Option<usize> {
-        (0..self.len())
-            .find(|&slot| self.keys[slot] <= key && self.lanes.is_contained_by(slot, bounds))
+        let mut mask = 0u8;
+        for slot in 0..PAGE_CAPACITY {
+            let subsumed = (self.keys[slot] <= key) & self.lanes.is_contained_by(slot, bounds);
+            mask |= (subsumed as u8) << slot;
+        }
+        let mask = mask & self.used_slots();
+        (mask != 0).then(|| mask.trailing_zeros() as usize)
     }
 
     #[inline(always)]
@@ -494,6 +525,12 @@ impl LeafPage {
 
 impl InternalPage {
     fn choose_subtree(&self, bounds: &NodeBounds) -> usize {
+        // A slot that contains the bounds needs no enlargement, so take it when it's
+        // the only one.
+        let containing = self.containment_mask(bounds);
+        if containing.is_power_of_two() {
+            return containing.trailing_zeros() as usize;
+        }
         let lanes = &self.lanes;
         let half_perimeters: [f32; PAGE_CAPACITY] = std::array::from_fn(|slot| {
             heuristic_extent(lanes.min_x[slot], lanes.max_x[slot])

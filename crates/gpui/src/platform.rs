@@ -676,7 +676,8 @@ pub trait Platform: 'static {
 
     /// Reads the given clipboard, resolving once its contents are available.
     ///
-    /// Most platforms read synchronously and return a ready task. Platforms
+    /// Most platforms read synchronously and return a ready task. Wayland
+    /// transfers the contents from their owner in the background. Platforms
     /// whose clipboard access is inherently asynchronous and permission-gated
     /// (e.g. the browser's async clipboard API) override this method; on those
     /// platforms [`Platform::read_clipboard`] cannot return the clipboard
@@ -1612,7 +1613,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// platform's text input session (e.g. attributes of the hidden editable
     /// element on web). Called only when the configuration changes, because
     /// reconfiguring a live input session can restart the IME connection.
-    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
+    ///
+    /// Implement this as an explicit no-op if the platform has no equivalent.
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration);
 
     /// Inform the operating system that the text input state has changed
     fn text_input_state_changed(&self, _change: TextInputStateChange) {}
@@ -3063,6 +3066,10 @@ pub trait InputHandler: 'static {
 /// platform whenever it changes; the platform maps the fields onto its native
 /// input-session attributes (on web, DOM attributes of the hidden editable
 /// element such as `autocorrect` and `enterkeyhint`).
+///
+/// iOS and web apply every field. Wayland passes all but `input_action` to the
+/// input method as hints, which it may ignore. macOS, Windows and X11 have no
+/// equivalent for GPUI's text regions and ignore the configuration.
 ///
 /// The default disables all text assistance and requests no particular action
 /// key presentation.

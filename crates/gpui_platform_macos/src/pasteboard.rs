@@ -65,48 +65,24 @@ impl Pasteboard {
         &self,
         image_preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
-        // SAFETY: The property list and its elements are checked before using their typed APIs.
-        unsafe {
-            // Check for file paths first
-            #[expect(
-                deprecated,
-                reason = "Preserve the existing file-copy pasteboard format"
-            )]
-            let filenames = self.inner.propertyListForType(NSFilenamesPboardType);
-            if let Some(filenames) = filenames
-                .as_ref()
-                .and_then(|filenames| filenames.downcast_ref::<NSArray>())
-            {
-                let mut paths = SmallVec::new();
-                for file in filenames {
-                    if let Some(file) = file.downcast_ref::<NSString>() {
-                        let path = file.UTF8String();
-                        if path.is_null() {
-                            continue;
-                        }
-                        let path = CStr::from_ptr(path).to_string_lossy().into_owned();
-                        paths.push(PathBuf::from(path));
-                    }
-                }
-                if !paths.is_empty() {
-                    let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
+        // Check for file paths first
+        if let Some(paths) = read_external_paths(&self.inner) {
+            let mut entries = vec![ClipboardEntry::ExternalPaths(paths)];
 
-                    // Also include the string representation so text editors can
-                    // paste the path as text.
-                    if let Some(string_item) = self.read_string_from_pasteboard() {
-                        entries.push(string_item);
-                    }
-
-                    return Some(ClipboardItem { entries });
-                }
+            // Also include the string representation so text editors can
+            // paste the path as text.
+            if let Some(string_item) = self.read_string_from_pasteboard() {
+                entries.push(string_item);
             }
 
-            // Next, check for a plain string.
-            if let Some(string_entry) = self.read_string_from_pasteboard() {
-                return Some(ClipboardItem {
-                    entries: vec![string_entry],
-                });
-            }
+            return Some(ClipboardItem { entries });
+        }
+
+        // Next, check for a plain string.
+        if let Some(string_entry) = self.read_string_from_pasteboard() {
+            return Some(ClipboardItem {
+                entries: vec![string_entry],
+            });
         }
 
         self.read_image(image_preferences).map(ClipboardItem::from)
@@ -244,6 +220,34 @@ impl Pasteboard {
 
         self.inner.setData_forType(Some(&bytes), &kind);
     }
+}
+
+/// Reads the file paths that another application copied or is dragging.
+///
+/// The property list comes from that application, so this skips anything that isn't a
+/// string in an array. Returns `None` if no paths remain.
+pub(crate) fn read_external_paths(pasteboard: &NSPasteboard) -> Option<ExternalPaths> {
+    #[expect(
+        deprecated,
+        reason = "Preserve the existing file-copy and file-drop pasteboard format"
+    )]
+    // SAFETY: NSFilenamesPboardType is an immutable AppKit constant.
+    let filenames = pasteboard.propertyListForType(unsafe { NSFilenamesPboardType })?;
+    let paths = filenames
+        .downcast_ref::<NSArray>()?
+        .iter()
+        .filter_map(|filename| {
+            let path = filename.downcast_ref::<NSString>()?.UTF8String();
+            if path.is_null() {
+                return None;
+            }
+            // SAFETY: A non-null UTF8String is NUL-terminated and lives at least as long as
+            // `filename`, which outlives this copy.
+            let path = unsafe { CStr::from_ptr(path) };
+            Some(PathBuf::from(path.to_string_lossy().into_owned()))
+        })
+        .collect::<SmallVec<_>>();
+    (!paths.is_empty()).then_some(ExternalPaths(paths))
 }
 
 fn image_format_for_type(kind: &NSString) -> Option<ImageFormat> {

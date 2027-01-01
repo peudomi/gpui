@@ -4,7 +4,9 @@ use crate::{
     drawable_request::{Acquired, DrawableRequest},
     events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
-    main_thread_marker, ns_string, renderer,
+    main_thread_marker, ns_string,
+    pasteboard::read_external_paths,
+    renderer,
 };
 use anyhow::Result;
 use block2::RcBlock;
@@ -15,9 +17,9 @@ use gpui::{
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
-    px, size,
+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, TextInputConfiguration,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -43,12 +45,12 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
     NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
-    NSEventModifierFlags, NSEventType, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement,
-    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
-    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWorkspace,
+    NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardWriting,
+    NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
+    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -58,14 +60,12 @@ use objc2_foundation::{
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
 use raw_window_handle as rwh;
-use smallvec::SmallVec;
 use std::{
     cell::Cell,
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
     ptr::{self, NonNull},
     rc::{Rc, Weak},
     sync::{
@@ -1956,6 +1956,10 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().input_handler.take()
     }
 
+    // `NSTextInputClient` has no equivalent. AppKit's `NSTextInputTraits` belong
+    // to `NSTextCheckingClient`, which GPUI's view doesn't implement.
+    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
+
     fn prompt(
         &self,
         level: PromptLevel,
@@ -3363,6 +3367,25 @@ fn should_send_key_to_ime_first(
     }
 }
 
+/// The text a keyboard layout types with Control+Option, which native text
+/// views insert when no shortcut takes the press.
+fn control_option_text(keystroke: &Keystroke) -> Option<&str> {
+    let Modifiers {
+        control,
+        alt,
+        platform,
+        function,
+        shift: _,
+    } = keystroke.modifiers;
+    if !control || !alt || platform || function {
+        return None;
+    }
+    keystroke
+        .key_char
+        .as_deref()
+        .filter(|text| !text.chars().any(char::is_control))
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3461,6 +3484,18 @@ extern "C" fn handle_key_event(
                 if handled == Some(Bool::YES) {
                     return Bool::YES;
                 }
+            }
+
+            // AppKit offers Control+Option presses as key equivalents first, and
+            // the key down that follows is ignored above, so insert the text a
+            // layout types with them here.
+            if let Some(text) = control_option_text(&key_down_event.keystroke)
+                && with_input_handler(this, |input_handler| {
+                    input_handler.replace_text_in_range(None, text)
+                })
+                .is_some()
+            {
+                return Bool::YES;
             }
 
             // Don't send key equivalents to the input handler if there are key modifiers other
@@ -4521,7 +4556,7 @@ extern "C" fn dragging_entered(
     // An app-private drag carries no paths; an empty list still has to reach
     // the app so a suspended in-app drag can be restored in this window.
     let paths = external_paths_from_event(dragging_info)
-        .or_else(|| is_private_drag(dragging_info).then(|| ExternalPaths(SmallVec::new())));
+        .or_else(|| is_private_drag(dragging_info).then(ExternalPaths::default));
     if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
         && send_file_drop_event(window_state, event)
     {
@@ -4612,22 +4647,12 @@ fn is_private_drag(dragging_info: *mut AnyObject) -> bool {
 }
 
 fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
-    let mut paths = SmallVec::new();
-    let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
-    if pasteboard.is_null() {
-        return None;
-    }
-    #[expect(
-        deprecated,
-        reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
-    )]
-    let filenames: *mut NSArray<NSString> =
-        unsafe { msg_send![pasteboard, propertyListForType: NSFilenamesPboardType] };
-    let filenames = unsafe { filenames.as_ref() }?;
-    for file in filenames {
-        paths.push(PathBuf::from(file.to_string()))
-    }
-    Some(ExternalPaths(paths))
+    // SAFETY: AppKit passes a live NSDraggingInfo, whose `draggingPasteboard` takes no
+    // arguments and returns an NSPasteboard. `Option` handles an unexpected null.
+    let pasteboard: Option<Retained<NSPasteboard>> =
+        unsafe { msg_send![dragging_info, draggingPasteboard] };
+    let pasteboard = pasteboard?;
+    read_external_paths(&pasteboard)
 }
 
 extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: *mut AnyObject) {

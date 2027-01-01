@@ -469,7 +469,7 @@ impl std::fmt::Display for TaskStatistics {
                 "{:<20} - {}:{}\n",
                 format!("{:?}", timing.poll_duration()),
                 timing.location.file(),
-                timing.location.column()
+                timing.location.line()
             ))?;
         }
         f.write_str("Tasks that ran the longest\n")?;
@@ -478,7 +478,7 @@ impl std::fmt::Display for TaskStatistics {
                 "{:<20} - {}:{}\n",
                 format!("{:?}", timing.since_spawn()),
                 timing.location.file(),
-                timing.location.column()
+                timing.location.line()
             ))?;
         }
         Ok(())
@@ -516,14 +516,14 @@ impl TaskStatistics {
             let to_replace = self
                 .longest_poll_times
                 .iter()
-                .position_min_by_key(|task| task.since_spawn())
+                .position_min_by_key(|task| task.poll_duration())
                 .expect("guarded by the comparison with nth_longest_yield_time");
             self.longest_poll_times[to_replace] = task;
 
             self.poll_time_to_beat = self
                 .longest_poll_times
                 .iter()
-                .map(|task| task.since_spawn())
+                .map(|task| task.poll_duration())
                 .min()
                 .expect("never empty");
         }
@@ -1813,6 +1813,49 @@ mod tests {
         assert_eq!(running.kind, TaskKind::Blocking);
         assert_eq!(running.location.file(), file!());
         assert_eq!(running.location.line(), line);
+    }
+
+    #[test]
+    fn profiler_retains_the_five_longest_polls() {
+        let mut timings = ThreadTimings::new(None, std::thread::current().id());
+        let mut start = Instant::now() + Duration::from_millis(500);
+        let location = std::panic::Location::caller();
+        // The task with the shortest poll was waiting the longest before polling.
+        for (wait, poll) in [(500, 1), (400, 2), (300, 3), (200, 4), (100, 5), (0, 6)] {
+            let spawned = start - Duration::from_millis(wait);
+            timings.update_running_task(SpawnTime::new(spawned), location, start);
+            start += Duration::from_millis(poll);
+            timings.save_task_timing(YieldTime(start));
+        }
+        let mut polls = timings.stats.longest_poll_times.map(|t| t.poll_duration());
+        polls.sort_unstable();
+        assert_eq!(polls, [2, 3, 4, 5, 6].map(Duration::from_millis));
+        let source = format!("{}:{}", location.file(), location.line());
+        let report = timings.stats.to_string();
+        assert_eq!(
+            report
+                .lines()
+                .filter(|line| line.ends_with(&source))
+                .count(),
+            10
+        );
+    }
+
+    #[test]
+    fn profiler_retains_the_five_longest_actions() {
+        let mut stats = ActionStatistics::default();
+        let mut start = Instant::now();
+        for ms in [100, 1, 4, 3, 2, 5, 110] {
+            stats.update_running_action("example", start);
+            start += Duration::from_millis(ms);
+            stats.save_action_timing(start);
+        }
+        let durations = stats
+            .longest_runtimes(false)
+            .map(|action| action.runtime())
+            .sorted()
+            .collect_vec();
+        assert_eq!(durations, [3, 4, 5, 100, 110].map(Duration::from_millis));
     }
 
     #[test]

@@ -378,9 +378,29 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        let lock = self.0.read();
-        let loaded = lock.loaded_font(font_id);
+        let mut state = self.0.write();
+        let loaded = state.loaded_font(font_id);
         let metrics = loaded.font.as_swash().metrics(&loaded.coords);
+        let bounding_box = match loaded.font.metrics().bounds {
+            Some(b) if b.x_min < b.x_max && b.y_min < b.y_max => {
+                Bounds::from_corners(point(b.x_min, b.y_min), point(b.x_max, b.y_max))
+            }
+            Some(_) | None => Bounds {
+                origin: point(0., -metrics.descent),
+                size: size(metrics.max_width, metrics.ascent + metrics.descent),
+            },
+        };
+        // OS/2 tables before version 2 have no cap or x height, and swash reports 0. OpenType
+        // defines them as the heights of "H" and "x", so measure those instead.
+        let mut height_of = |declared: f32, ch| {
+            if declared == 0. {
+                state.outline_top(font_id, ch).unwrap_or(0.)
+            } else {
+                declared
+            }
+        };
+        let cap_height = height_of(metrics.cap_height, 'H');
+        let x_height = height_of(metrics.x_height, 'x');
 
         FontMetrics {
             units_per_em: metrics.units_per_em as u32,
@@ -389,17 +409,9 @@ impl PlatformTextSystem for CosmicTextSystem {
             line_gap: metrics.leading,
             underline_position: metrics.underline_offset,
             underline_thickness: metrics.stroke_size,
-            cap_height: metrics.cap_height,
-            x_height: metrics.x_height,
-            bounding_box: match loaded.font.metrics().bounds {
-                Some(b) if b.x_min < b.x_max && b.y_min < b.y_max => {
-                    Bounds::from_corners(point(b.x_min, b.y_min), point(b.x_max, b.y_max))
-                }
-                Some(_) | None => Bounds {
-                    origin: point(0., -metrics.descent),
-                    size: size(metrics.max_width, metrics.ascent + metrics.descent),
-                },
-            },
+            cap_height,
+            x_height,
+            bounding_box,
         }
     }
 
@@ -499,6 +511,17 @@ impl CosmicTextSystemState {
 
     fn loaded_font(&self, font_id: FontId) -> &LoadedFont {
         &self.loaded_fonts[font_id.0]
+    }
+
+    fn outline_top(&mut self, font_id: FontId, ch: char) -> Option<f32> {
+        let glyph = u16::try_from(self.glyph_for_char(font_id, ch)?.0).ok()?;
+        let loaded = &self.loaded_fonts[font_id.0];
+        let mut scaler = self
+            .swash_scale_context
+            .builder(loaded.font.as_swash())
+            .normalized_coords(&loaded.coords)
+            .build();
+        Some(scaler.scale_outline(glyph)?.bounds().max.y)
     }
 
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
