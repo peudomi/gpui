@@ -9,7 +9,10 @@ use gpui::{
 
 use crate::{AxisExt as _, InteractiveElementExt, TestSupportExt as _, theme::ActiveTheme as _};
 
+#[cfg(not(target_os = "ios"))]
 pub(crate) const HANDLE_PADDING: Pixels = px(4.);
+#[cfg(target_os = "ios")]
+pub(crate) const HANDLE_PADDING: Pixels = px(9.5);
 pub(crate) const HANDLE_SIZE: Pixels = px(1.);
 
 type DragConstructor<T, E> = Box<dyn Fn(&T, &Point<Pixels>, &mut Window, &mut App) -> Entity<E>>;

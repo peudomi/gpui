@@ -176,6 +176,11 @@ A merge must keep all of them:
    it when upstream changes the file, and do not add `gpui-fast*` keys to the
    root `Cargo.toml`.
 
+5. **Touch-sized resize handles on iOS.** `HANDLE_PADDING` in
+   `src/resizable/resize_handle.rs` is `px(9.5)` under `target_os = "ios"`, so a
+   handle's band is 20 px for a finger while its 1 px line stays the same.
+   Other targets keep upstream's `px(4.)`.
+
 Apart from fork change 4, `crates/gpui_base/Cargo.toml` is not edited. It names
 its dependencies with `workspace = true`, and the root `Cargo.toml` provides
 those keys:
