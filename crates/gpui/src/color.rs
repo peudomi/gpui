@@ -29,6 +29,15 @@ pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
     unpremultiply(color);
 }
 
+/// Multiplies the color channels by the alpha in the last channel, rounding to nearest.
+#[inline]
+pub fn premultiply(color: &mut [u8; 4]) {
+    let [channels @ .., alpha] = color;
+    for channel in channels {
+        *channel = ((u16::from(*channel) * u16::from(*alpha) + 127) / 255) as u8;
+    }
+}
+
 pub(crate) fn unpremultiply(color: &mut [u8]) {
     if color[3] > 0 && color[3] < 255 {
         let a = color[3] as f32 / 255.;
@@ -1065,6 +1074,20 @@ mod tests {
             a: 1.0,
         };
         assert_eq!(u32::from(color), 0xff0000ff);
+    }
+
+    #[test]
+    fn test_premultiply_rounds_to_nearest() {
+        for (mut pixel, expected) in [
+            ([10, 20, 30, 255], [10, 20, 30, 255]),
+            // A channel of 1 at half alpha is 128/255, which has to round up.
+            ([200, 100, 1, 128], [100, 50, 1, 128]),
+            ([255, 255, 255, 1], [1, 1, 1, 1]),
+            ([255, 255, 255, 0], [0, 0, 0, 0]),
+        ] {
+            premultiply(&mut pixel);
+            assert_eq!(pixel, expected);
+        }
     }
 
     #[test]

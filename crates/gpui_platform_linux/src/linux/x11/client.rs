@@ -44,7 +44,7 @@ use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
-    XimHandler, button_or_scroll_from_event_detail, check_reply,
+    XimComposition, XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
     pressed_button_from_mask, xcb_flush,
@@ -128,7 +128,6 @@ enum RefreshState {
 }
 
 #[derive(Debug)]
-#[non_exhaustive]
 enum EventHandlerError {
     XCBConnectionError(ConnectionError),
     XIMClientError(xim::ClientError),
@@ -208,7 +207,7 @@ pub(crate) struct X11ClientState {
 
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
-    xkb_device_id: i32,
+    pub(crate) xkb_device_id: i32,
     client_side_decorations_supported: bool,
     /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
     /// indexed by screen. Each screen can have its own window manager.
@@ -232,7 +231,7 @@ pub(crate) struct X11ClientState {
 
     pub(crate) compose_state: Option<xkbc::compose::State>,
     pub(crate) pre_edit_text: Option<String>,
-    pub(crate) composing: bool,
+    pub(crate) xim_composition: XimComposition,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
@@ -288,7 +287,7 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
-        if state.composing || state.ximc.is_none() {
+        if state.xim_composition.is_composing() || state.ximc.is_none() {
             return;
         }
 
@@ -482,15 +481,7 @@ impl X11Connection {
 
         let xkb_context = new_xkb_context()?;
         let xkb_device_id = xkbc::x11::get_core_keyboard_device_id(&xcb_connection);
-        let xkb_state = {
-            let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                &xkb_context,
-                &xcb_connection,
-                xkb_device_id,
-                xkbc::KEYMAP_COMPILE_NO_FLAGS,
-            );
-            xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
-        };
+        let xkb_state = read_xkb_state(&xkb_context, &xcb_connection, xkb_device_id)?;
         let compose_state = get_xkb_compose_state(&xkb_context);
         let layout_idx = xkb_state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
         let layout_name = xkb_state
@@ -564,7 +555,7 @@ impl X11Connection {
                 compose_state,
                 pre_edit_text: None,
                 pre_key_char_down: None,
-                composing: false,
+                xim_composition: XimComposition::default(),
 
                 cursor_handle,
                 cursor_styles: FxHashMap::default(),
@@ -890,7 +881,7 @@ impl X11Client {
 
     pub(crate) fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
-        state.composing = false;
+        state.xim_composition.reset();
         if let Some(mut ximc) = state.ximc.take() {
             if let Some(xim_handler) = state.xim_handler.as_ref() {
                 ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
@@ -1054,7 +1045,8 @@ impl X11Client {
                         state.atoms.XDND_DATA,
                         AtomEnum::ANY,
                         0,
-                        1024,
+                        // The whole list, however many files it has.
+                        u32::MAX,
                     ),
                 )
                 .log_err();
@@ -1139,20 +1131,14 @@ impl X11Client {
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
-                let xkb_state = {
-                    let xkb_keymap = xkbc::x11::keymap_new_from_device(
-                        &state.xkb_context,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                        xkbc::KEYMAP_COMPILE_NO_FLAGS,
-                    );
-                    xkbc::x11::state_new_from_device(
-                        &xkb_keymap,
-                        &state.xcb_connection,
-                        state.xkb_device_id,
-                    )
-                };
-                state.xkb = xkb_state;
+                // Reading fails if another program changes the keymap at the same time. Keep the old
+                // one until the event for that change arrives.
+                state.xkb = read_xkb_state(
+                    &state.xkb_context,
+                    &state.xcb_connection,
+                    state.xkb_device_id,
+                )
+                .log_err()?;
                 drop(state);
                 self.handle_keyboard_layout_change();
             }
@@ -1290,7 +1276,14 @@ impl X11Client {
 
                 let position = xi2_position(event.event_x, event.event_y, state.scale_factor);
 
-                if state.composing && state.ximc.is_some() {
+                if state.xim_composition.is_composing() && state.ximc.is_some() {
+                    let pressed_composing_window = state
+                        .xim_handler
+                        .as_ref()
+                        .is_some_and(|handler| handler.window == event.event);
+                    if pressed_composing_window {
+                        state.xim_composition.keep_on_press(event.time);
+                    }
                     drop(state);
                     self.reset_ime();
                     window.handle_ime(ImeInput::UnmarkText);
@@ -1547,6 +1540,9 @@ impl X11Client {
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
             XimCallbackEvent::XimXEvent(event) => {
+                if let Event::KeyPress(key) = &event {
+                    self.0.borrow_mut().xim_composition.key_returned(key.time);
+                }
                 self.handle_event(event);
             }
             XimCallbackEvent::XimCommitEvent(window, text) => {
@@ -1594,10 +1590,10 @@ impl X11Client {
             log::error!("bug: Failed to get window for XIM commit");
             return None;
         };
-        let mut state = self.0.borrow_mut();
-        state.composing = false;
-        drop(state);
-        window.handle_ime(ImeInput::InsertText(text));
+        let input = self.0.borrow_mut().xim_composition.commit(text);
+        if let Some(input) = input {
+            window.handle_ime(input);
+        }
         Some(())
     }
 
@@ -1609,9 +1605,9 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
-        state.composing = !text.is_empty();
+        let input = state.xim_composition.preedit(text);
         drop(state);
-        window.handle_ime(ImeInput::from_xim_preedit(text));
+        window.handle_ime(input);
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = ximc
@@ -2877,6 +2873,31 @@ fn get_dpi_factor((width_px, height_px): (u32, u32), (width_mm, height_mm): (u64
 #[inline]
 fn valid_scale_factor(scale_factor: f32) -> bool {
     scale_factor.is_sign_positive() && scale_factor.is_normal()
+}
+
+/// Reads the keymap and the pressed modifiers from the X server. xkbcommon returns null for a
+/// keymap that it cannot read, which its wrappers pass on.
+fn read_xkb_state(
+    context: &xkbc::Context,
+    connection: &XCBConnection,
+    device_id: i32,
+) -> anyhow::Result<xkbc::State> {
+    let keymap = xkbc::x11::keymap_new_from_device(
+        context,
+        connection,
+        device_id,
+        xkbc::KEYMAP_COMPILE_NO_FLAGS,
+    );
+    anyhow::ensure!(
+        !keymap.get_raw_ptr().is_null(),
+        "X11: Failed to read the keymap"
+    );
+    let state = xkbc::x11::state_new_from_device(&keymap, connection, device_id);
+    anyhow::ensure!(
+        !state.get_raw_ptr().is_null(),
+        "X11: Failed to read the keyboard state"
+    );
+    Ok(state)
 }
 
 #[inline]

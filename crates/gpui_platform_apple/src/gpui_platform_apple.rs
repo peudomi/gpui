@@ -7,13 +7,15 @@ pub mod keychain;
 pub mod process_info;
 
 #[cfg(feature = "font-kit")]
+mod font_file;
+#[cfg(feature = "font-kit")]
 mod open_type;
 #[cfg(feature = "font-kit")]
 mod text_system;
 
 use objc2::MainThreadMarker;
 
-pub use dispatcher::{AppleActivity, AppleDispatcher};
+pub use dispatcher::{AppleActivity, AppleDispatcher, AppleForegroundSession};
 #[cfg(feature = "font-kit")]
 pub use text_system::AppleTextSystem;
 

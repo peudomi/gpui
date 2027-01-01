@@ -162,5 +162,8 @@ impl std::fmt::Debug for KeyBinding {
 /// A unique identifier for retrieval of metadata associated with a key binding.
 /// Intended to be used as an index or key into a user-defined store of metadata
 /// associated with the binding, such as the source of the binding.
+///
+/// A smaller index is a stronger source. [`NoAction`](crate::NoAction) and
+/// [`Unbind`](crate::Unbind) don't disable bindings from stronger sources than their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyBindingMetaIndex(pub u32);

@@ -97,6 +97,8 @@ impl Div {
 /// bounds of the children after the layout phase is complete.
 pub struct DivFrameState {
     child_layout_ids: SmallVec<[LayoutId; 2]>,
+    /// Whether prepaint reached the children, without which they can't be painted.
+    children_prepainted: bool,
 }
 
 impl Styled for Div {
@@ -188,7 +190,13 @@ impl Element for Div {
             )
         });
 
-        (layout_id, DivFrameState { child_layout_ids })
+        (
+            layout_id,
+            DivFrameState {
+                child_layout_ids,
+                children_prepainted: false,
+            },
+        )
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -230,6 +238,10 @@ impl Element for Div {
                 child_min = child_min.min(&child_bounds.origin);
                 child_max = child_max.max(&child_bounds.bottom_right());
                 children.push(child_bounds);
+
+                if has_prepaint_listener {
+                    children_bounds.push(child_bounds);
+                }
             }
             scroll_handle.set_children(children);
             (child_max - child_min).into()
@@ -258,6 +270,7 @@ impl Element for Div {
                 if style.display == Display::None {
                     return hitbox;
                 }
+                request_layout.children_prepainted = true;
 
                 window.with_image_cache(image_cache, |window| {
                     window.with_element_offset(scroll_offset, |window| {
@@ -291,7 +304,7 @@ impl Element for Div {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         hitbox: &mut Option<Hitbox>,
         window: &mut Window,
         cx: &mut App,
@@ -310,8 +323,9 @@ impl Element for Div {
                 window,
                 cx,
                 |style, window, cx| {
-                    // skip children
-                    if style.display == Display::None {
+                    // Group styles need the group's hitbox, which is known only while painting, so
+                    // they can show an element whose children were skipped in prepaint.
+                    if style.display == Display::None || !request_layout.children_prepainted {
                         return;
                     }
 
@@ -321,5 +335,115 @@ impl Element for Div {
                 },
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AppContext as _, Context, Empty, IntoElement, Modifiers, MouseButton, Render, ScrollHandle,
+        StatefulInteractiveElement as _, TestAppContext, canvas, px, size,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    struct ScrollContainer {
+        scroll_handle: Option<ScrollHandle>,
+        reported: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    }
+
+    impl Render for ScrollContainer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let reported = self.reported.clone();
+            let container = div()
+                .on_children_prepainted(move |bounds, _, _| *reported.borrow_mut() = bounds)
+                .id("container")
+                .w(px(100.))
+                .h(px(30.))
+                .overflow_y_scroll()
+                .children((0..3).map(|_| div().w(px(10.)).h(px(20.))));
+            match &self.scroll_handle {
+                Some(scroll_handle) => container.track_scroll(scroll_handle),
+                None => container,
+            }
+        }
+    }
+
+    #[crate::test]
+    fn children_prepainted_reports_children_of_a_tracked_scroll_container(cx: &mut TestAppContext) {
+        let expected = [px(0.), px(20.), px(40.)]
+            .map(|top| Bounds::new(point(px(0.), top), size(px(10.), px(20.))));
+
+        for scroll_handle in [None, Some(ScrollHandle::new())] {
+            let reported = Rc::new(RefCell::new(Vec::new()));
+            cx.add_window_view(|_, _| ScrollContainer {
+                scroll_handle: scroll_handle.clone(),
+                reported: reported.clone(),
+            });
+            assert_eq!(
+                *reported.borrow(),
+                expected,
+                "tracked: {}",
+                scroll_handle.is_some()
+            );
+            if let Some(scroll_handle) = scroll_handle {
+                assert_eq!(scroll_handle.bounds_for_item(2), Some(expected[2]));
+            }
+        }
+    }
+
+    #[crate::test]
+    fn children_hidden_in_prepaint_are_not_painted_by_a_group_style(cx: &mut TestAppContext) {
+        struct HiddenUntilGroupHover {
+            child_painted: Rc<Cell<bool>>,
+        }
+
+        impl Render for HiddenUntilGroupHover {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let child_painted = self.child_painted.clone();
+                div()
+                    .id("row")
+                    .group("row")
+                    .size(px(100.))
+                    .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+                    .child(
+                        div()
+                            .hidden()
+                            .group_hover("row", |style| style.flex())
+                            .group_drag_over::<()>("row", |style| style.flex())
+                            .child(canvas(
+                                |_, _, _| {},
+                                move |_, _, _, _| child_painted.set(true),
+                            )),
+                    )
+            }
+        }
+
+        let child_painted = Rc::new(Cell::new(false));
+        let (_, mut cx) = cx.add_window_view(|_, _| HiddenUntilGroupHover {
+            child_painted: child_painted.clone(),
+        });
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked_with_frame();
+        assert!(!child_painted.get());
+
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(40.), px(40.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked_with_frame();
+        assert!(!child_painted.get());
     }
 }

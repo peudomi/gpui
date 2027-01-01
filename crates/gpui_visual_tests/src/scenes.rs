@@ -1,14 +1,17 @@
 mod composite;
 mod draw_order;
 mod images;
+mod interaction;
 mod path_geometry;
 mod primitives;
+mod style_cases;
 mod text;
 
 use crate::scene::{
     Backdrop, SCALE_FACTORS, ScaleFactor, SceneSpec, Variants, WHOLE_AND_FRACTIONAL_SCALES,
 };
 
+pub use style_cases::{StyleCase, style_cases};
 pub use text::{SCRIPT_SAMPLES, WRAPPED_SCRIPT_SAMPLES};
 
 /// A scene, not in the catalog, of large images that fill the sprite atlas, different for each
@@ -75,6 +78,8 @@ pub fn catalog() -> Vec<SceneSpec> {
         composite::layout().with_variants(LIGHT_INTERFACE),
         composite::lists_scrolled().with_variants(LIGHT_INTERFACE),
         composite::states().with_variants(LIGHT_INTERFACE),
+        interaction::still_pointer().with_variants(LIGHT_INTERFACE),
+        interaction::overlays().with_variants(LIGHT_INTERFACE),
         composite::animation_frames().with_variants(ANIMATION),
     ]
 }

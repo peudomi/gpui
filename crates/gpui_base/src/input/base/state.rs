@@ -6,10 +6,10 @@ use gpui::TextAlign;
 use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Edges, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, UTF16Selection, WeakFocusHandle, Window, actions, div, point,
-    prelude::FluentBuilder as _, px,
+    KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Point, Render, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, UTF16Selection, WeakFocusHandle,
+    Window, actions, div, point, prelude::FluentBuilder as _, px,
 };
 use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
 use ropey::{Rope, RopeSlice};
@@ -41,6 +41,7 @@ use super::{
 use crate::ScrollbarPlacement;
 use crate::Side;
 use crate::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
+use crate::event::observe_window_frame;
 use crate::input::blink_cursor::CURSOR_WIDTH;
 use crate::input::movement::MoveDirection;
 use crate::input::rope_ext::{
@@ -184,210 +185,172 @@ impl InputEditsEvent {
 pub(super) const CONTEXT: &str = "Input";
 
 pub(crate) fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, Some(CONTEXT)),
-        KeyBinding::new("shift-backspace", Backspace, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-h", Backspace, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-backspace", Backspace, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-d", Delete, Some(CONTEXT)),
-        KeyBinding::new("delete", Delete, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("shift-delete", Delete, Some(CONTEXT)),
-        // Windows/Linux convention: Shift+Delete cuts the selection.
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("shift-delete", Cut, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-backspace", DeleteToBeginningOfLine, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-k", DeleteToEndOfLine, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-delete", DeleteToEndOfLine, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("alt-backspace", DeleteToPreviousWordStart, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-backspace", DeleteToPreviousWordStart, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("alt-delete", DeleteToNextWordEnd, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-delete", DeleteToNextWordEnd, Some(CONTEXT)),
-        KeyBinding::new(
-            "enter",
-            Enter {
-                secondary: false,
-                shift: false,
-            },
-            Some(CONTEXT),
-        ),
-        KeyBinding::new(
-            "shift-enter",
-            Enter {
-                secondary: false,
-                shift: true,
-            },
-            Some(CONTEXT),
-        ),
-        KeyBinding::new(
-            if cx.platform_info().is_mac() {
-                "cmd-enter"
-            } else {
-                "ctrl-enter"
-            },
-            Enter {
-                secondary: true,
-                shift: false,
-            },
-            Some(CONTEXT),
-        ),
-        KeyBinding::new("escape", Escape, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-p", MoveUp, Some(CONTEXT)),
-        KeyBinding::new("up", MoveUp, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-n", MoveDown, Some(CONTEXT)),
-        KeyBinding::new("down", MoveDown, Some(CONTEXT)),
-        KeyBinding::new("alt-up", SignatureHelpPrevious, Some(CONTEXT)),
-        KeyBinding::new("alt-down", SignatureHelpNext, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-b", MoveLeft, Some(CONTEXT)),
-        KeyBinding::new("left", MoveLeft, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-f", MoveRight, Some(CONTEXT)),
-        KeyBinding::new("right", MoveRight, Some(CONTEXT)),
-        KeyBinding::new("pageup", MovePageUp, Some(CONTEXT)),
-        KeyBinding::new("pagedown", MovePageDown, Some(CONTEXT)),
-        KeyBinding::new("tab", IndentInline, Some(CONTEXT)),
-        KeyBinding::new("shift-tab", OutdentInline, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-]", Indent, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-]", Indent, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-[", Outdent, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-[", Outdent, Some(CONTEXT)),
-        KeyBinding::new("shift-left", SelectLeft, Some(CONTEXT)),
-        KeyBinding::new("shift-right", SelectRight, Some(CONTEXT)),
-        KeyBinding::new("shift-up", SelectUp, Some(CONTEXT)),
-        KeyBinding::new("shift-down", SelectDown, Some(CONTEXT)),
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        KeyBinding::new("shift-alt-left", SelectLeft, Some(CONTEXT)),
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        KeyBinding::new("shift-alt-right", SelectRight, Some(CONTEXT)),
-        // Avoid Ctrl+Alt+arrows on Linux, where desktops may reserve them.
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-alt-up", AddCursorAbove, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-alt-down", AddCursorBelow, Some(CONTEXT)),
-        #[cfg(target_os = "windows")]
-        KeyBinding::new("ctrl-alt-up", AddCursorAbove, Some(CONTEXT)),
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        KeyBinding::new("shift-alt-up", AddCursorAbove, Some(CONTEXT)),
-        #[cfg(target_os = "windows")]
-        KeyBinding::new("ctrl-alt-down", AddCursorBelow, Some(CONTEXT)),
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        KeyBinding::new("shift-alt-down", AddCursorBelow, Some(CONTEXT)),
-        KeyBinding::new("home", MoveHome, Some(CONTEXT)),
-        KeyBinding::new("end", MoveEnd, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-home", MoveToStart, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-end", MoveToEnd, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-home", SelectToStart, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-end", SelectToEnd, Some(CONTEXT)),
-        KeyBinding::new("shift-home", SelectToStartOfLine, Some(CONTEXT)),
-        KeyBinding::new("shift-end", SelectToEndOfLine, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-shift-a", SelectToStartOfLine, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-shift-e", SelectToEndOfLine, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("shift-cmd-left", SelectToStartOfLine, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("shift-cmd-right", SelectToEndOfLine, Some(CONTEXT)),
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        KeyBinding::new("alt-shift-left", SelectToPreviousWordStart, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-left", SelectToPreviousWordStart, Some(CONTEXT)),
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        KeyBinding::new("alt-shift-right", SelectToNextWordEnd, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-right", SelectToNextWordEnd, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-a", SelectAll, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-a", SelectAll, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-c", Copy, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-c", Copy, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-x", Cut, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-x", Cut, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-v", Paste, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-v", Paste, Some(CONTEXT)),
-        // Windows/Linux convention: Ctrl+Insert copies, Shift+Insert pastes.
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-insert", Copy, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("shift-insert", Paste, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-a", MoveHome, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-left", MoveHome, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-e", MoveEnd, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-right", MoveEnd, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-z", Undo, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-z", Redo, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-up", MoveToStart, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-down", MoveToEnd, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("alt-left", MoveToPreviousWord, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("alt-right", MoveToNextWord, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-left", MoveToPreviousWord, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-right", MoveToNextWord, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-up", SelectToStart, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-down", SelectToEnd, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-y", Redo, Some(CONTEXT)),
-        // GTK, and most editors on Windows and Linux, redo with Ctrl+Shift+Z.
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-shift-z", Redo, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-.", ToggleCodeActions, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-.", ToggleCodeActions, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-f", Search, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-f", Search, Some(CONTEXT)),
-        #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-f", Replace, Some(CONTEXT)),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-h", Replace, Some(CONTEXT)),
-    ]);
+    // The system the app runs on, not the one it was built for: a WebAssembly
+    // build is never macOS, but its visitor may be on one.
+    let os = cx.platform_info().os;
+    let mac = os == gpui::OperatingSystem::Mac;
+    let linux = os == gpui::OperatingSystem::Linux;
+    let windows = os == gpui::OperatingSystem::Windows;
+    cx.bind_keys(
+        [
+            Some(KeyBinding::new("backspace", Backspace, Some(CONTEXT))),
+            Some(KeyBinding::new("shift-backspace", Backspace, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-h", Backspace, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-backspace", Backspace, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-d", Delete, Some(CONTEXT))),
+            Some(KeyBinding::new("delete", Delete, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("shift-delete", Delete, Some(CONTEXT))),
+            // Windows/Linux convention: Shift+Delete cuts the selection.
+            (!mac).then(|| KeyBinding::new("shift-delete", Cut, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-backspace", DeleteToBeginningOfLine, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-k", DeleteToEndOfLine, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-delete", DeleteToEndOfLine, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("alt-backspace", DeleteToPreviousWordStart, Some(CONTEXT))),
+            (!mac).then(|| {
+                KeyBinding::new("ctrl-backspace", DeleteToPreviousWordStart, Some(CONTEXT))
+            }),
+            mac.then(|| KeyBinding::new("alt-delete", DeleteToNextWordEnd, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-delete", DeleteToNextWordEnd, Some(CONTEXT))),
+            Some(KeyBinding::new(
+                "enter",
+                Enter {
+                    secondary: false,
+                    shift: false,
+                },
+                Some(CONTEXT),
+            )),
+            Some(KeyBinding::new(
+                "shift-enter",
+                Enter {
+                    secondary: false,
+                    shift: true,
+                },
+                Some(CONTEXT),
+            )),
+            Some(KeyBinding::new(
+                if mac { "cmd-enter" } else { "ctrl-enter" },
+                Enter {
+                    secondary: true,
+                    shift: false,
+                },
+                Some(CONTEXT),
+            )),
+            Some(KeyBinding::new("escape", Escape, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-p", MoveUp, Some(CONTEXT))),
+            Some(KeyBinding::new("up", MoveUp, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-n", MoveDown, Some(CONTEXT))),
+            Some(KeyBinding::new("down", MoveDown, Some(CONTEXT))),
+            Some(KeyBinding::new(
+                "alt-up",
+                SignatureHelpPrevious,
+                Some(CONTEXT),
+            )),
+            Some(KeyBinding::new(
+                "alt-down",
+                SignatureHelpNext,
+                Some(CONTEXT),
+            )),
+            mac.then(|| KeyBinding::new("ctrl-b", MoveLeft, Some(CONTEXT))),
+            Some(KeyBinding::new("left", MoveLeft, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-f", MoveRight, Some(CONTEXT))),
+            Some(KeyBinding::new("right", MoveRight, Some(CONTEXT))),
+            Some(KeyBinding::new("pageup", MovePageUp, Some(CONTEXT))),
+            Some(KeyBinding::new("pagedown", MovePageDown, Some(CONTEXT))),
+            Some(KeyBinding::new("tab", IndentInline, Some(CONTEXT))),
+            Some(KeyBinding::new("shift-tab", OutdentInline, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-]", Indent, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-]", Indent, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-[", Outdent, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-[", Outdent, Some(CONTEXT))),
+            Some(KeyBinding::new("shift-left", SelectLeft, Some(CONTEXT))),
+            Some(KeyBinding::new("shift-right", SelectRight, Some(CONTEXT))),
+            Some(KeyBinding::new("shift-up", SelectUp, Some(CONTEXT))),
+            Some(KeyBinding::new("shift-down", SelectDown, Some(CONTEXT))),
+            (!mac && !linux).then(|| KeyBinding::new("shift-alt-left", SelectLeft, Some(CONTEXT))),
+            (!mac && !linux)
+                .then(|| KeyBinding::new("shift-alt-right", SelectRight, Some(CONTEXT))),
+            // Avoid Ctrl+Alt+arrows on Linux, where desktops may reserve them.
+            mac.then(|| KeyBinding::new("cmd-alt-up", AddCursorAbove, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-alt-down", AddCursorBelow, Some(CONTEXT))),
+            windows.then(|| KeyBinding::new("ctrl-alt-up", AddCursorAbove, Some(CONTEXT))),
+            (!mac && !windows)
+                .then(|| KeyBinding::new("shift-alt-up", AddCursorAbove, Some(CONTEXT))),
+            windows.then(|| KeyBinding::new("ctrl-alt-down", AddCursorBelow, Some(CONTEXT))),
+            (!mac && !windows)
+                .then(|| KeyBinding::new("shift-alt-down", AddCursorBelow, Some(CONTEXT))),
+            Some(KeyBinding::new("home", MoveHome, Some(CONTEXT))),
+            Some(KeyBinding::new("end", MoveEnd, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-home", MoveToStart, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-end", MoveToEnd, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-shift-home", SelectToStart, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-shift-end", SelectToEnd, Some(CONTEXT))),
+            Some(KeyBinding::new(
+                "shift-home",
+                SelectToStartOfLine,
+                Some(CONTEXT),
+            )),
+            Some(KeyBinding::new(
+                "shift-end",
+                SelectToEndOfLine,
+                Some(CONTEXT),
+            )),
+            mac.then(|| KeyBinding::new("ctrl-shift-a", SelectToStartOfLine, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-shift-e", SelectToEndOfLine, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("shift-cmd-left", SelectToStartOfLine, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("shift-cmd-right", SelectToEndOfLine, Some(CONTEXT))),
+            (mac || linux).then(|| {
+                KeyBinding::new("alt-shift-left", SelectToPreviousWordStart, Some(CONTEXT))
+            }),
+            (!mac).then(|| {
+                KeyBinding::new("ctrl-shift-left", SelectToPreviousWordStart, Some(CONTEXT))
+            }),
+            (mac || linux)
+                .then(|| KeyBinding::new("alt-shift-right", SelectToNextWordEnd, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-shift-right", SelectToNextWordEnd, Some(CONTEXT))),
+            (mac && !cfg!(target_family = "wasm"))
+                .then(|| KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-a", SelectAll, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-a", SelectAll, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-c", Copy, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-c", Copy, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-x", Cut, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-x", Cut, Some(CONTEXT))),
+            // Unbound in a browser, Cmd+V reaches the page as a `paste` event, which
+            // needs no clipboard permission and works without `https`.
+            (mac && !cfg!(target_family = "wasm"))
+                .then(|| KeyBinding::new("cmd-v", Paste, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-v", Paste, Some(CONTEXT))),
+            // Windows/Linux convention: Ctrl+Insert copies, Shift+Insert pastes.
+            (!mac).then(|| KeyBinding::new("ctrl-insert", Copy, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("shift-insert", Paste, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-a", MoveHome, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-left", MoveHome, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("ctrl-e", MoveEnd, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-right", MoveEnd, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-z", Undo, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-shift-z", Redo, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-up", MoveToStart, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-down", MoveToEnd, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("alt-left", MoveToPreviousWord, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("alt-right", MoveToNextWord, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-left", MoveToPreviousWord, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-right", MoveToNextWord, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-shift-up", SelectToStart, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-shift-down", SelectToEnd, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-z", Undo, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-y", Redo, Some(CONTEXT))),
+            // GTK, and most editors on Windows and Linux, redo with Ctrl+Shift+Z.
+            (!mac).then(|| KeyBinding::new("ctrl-shift-z", Redo, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-.", ToggleCodeActions, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-.", ToggleCodeActions, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-f", Search, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-f", Search, Some(CONTEXT))),
+            mac.then(|| KeyBinding::new("cmd-shift-f", Replace, Some(CONTEXT))),
+            (!mac).then(|| KeyBinding::new("ctrl-h", Replace, Some(CONTEXT))),
+        ]
+        .into_iter()
+        .flatten(),
+    );
 }
 
 /// A mouse position resolved for a columnar (block) selection.
@@ -529,6 +492,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) wrapping_indent: WrappingIndent,
     /// When false, Tab inserts a literal tab instead of indenting.
     pub(super) indent_with_tab: bool,
+    /// When false, Tab and Shift-Tab propagate for focus navigation instead of editing.
+    pub(super) accepts_tab: bool,
     pub(super) scroll_beyond_last_line: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
@@ -1001,6 +966,23 @@ impl<M: InputModeKind> InputBaseState<M> {
         !M::MULTI_LINE
     }
 
+    /// The key context of this input. `readonly` leaves Enter and Space to
+    /// whatever an input that cannot be edited is the trigger of.
+    ///
+    /// Built from its entries, as this runs every frame and parsing the same
+    /// text would copy each of them.
+    fn key_context(&self) -> KeyContext {
+        let mut context = KeyContext::default();
+        context.add(CONTEXT);
+        if self.is_code_editor() {
+            context.set("mode", "editor");
+        }
+        if !self.is_editable() {
+            context.add("readonly");
+        }
+        context
+    }
+
     /// Whether this input is a source-code editor.
     #[inline]
     pub fn is_code_editor(&self) -> bool {
@@ -1127,7 +1109,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                     }
                 }
             }),
-            cx.observe_window_bounds(window, |input, _, cx| input.cancel_mouse_gesture(cx)),
+            observe_window_frame(window, cx, |input, cx| input.cancel_mouse_gesture(cx)),
             cx.on_focus(&focus_handle, window, Self::on_focus),
             cx.on_blur(&focus_handle, window, Self::on_blur),
         ];
@@ -1148,6 +1130,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             soft_wrap: true,
             wrapping_indent: WrappingIndent::default(),
             indent_with_tab: true,
+            accepts_tab: true,
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
             blink_cursor,
@@ -1318,11 +1301,13 @@ impl<M: InputModeKind> InputBaseState<M> {
                 language,
                 highlighter,
                 bracket_matches,
+                bracket_pair_color_state,
                 ..
             } => {
                 language.set_name(new_language.into());
                 *highlighter.borrow_mut() = None;
                 **bracket_matches = Default::default();
+                *bracket_pair_color_state = None;
             }
             _ => {}
         }
@@ -1434,6 +1419,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.display_map.set_fold_candidates(candidates);
         }
         self.refresh_bracket_matches(cx);
+        self.refresh_bracket_pair_colors(cx);
         cx.notify();
     }
 
@@ -1475,10 +1461,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         let line_height = last_layout.line_height;
         let target_row = self.text.offset_to_point(offset.min(self.text.len())).row;
 
-        let mut y_offset = last_layout.visible_top;
-        for (vi, line) in last_layout.lines.iter().enumerate() {
-            let (spacer_above, spacer_below) = last_layout.spacers(vi);
-            y_offset += spacer_above;
+        for (vi, (line, (top, _))) in last_layout
+            .lines
+            .iter()
+            .zip(last_layout.row_extents())
+            .enumerate()
+        {
             let buffer_line = last_layout.visible_buffer_lines[vi];
             if buffer_line == target_row {
                 let prev_lines_offset = last_layout.visible_line_byte_offsets[vi];
@@ -1490,11 +1478,9 @@ impl<M: InputModeKind> InputBaseState<M> {
                     .position_for_index(local_offset, last_layout, false)
                     .unwrap_or_else(|| point(px(0.), px(0.)));
                 let sub_line_index = (pos.y / line_height) as usize;
-                let adjusted_pos = point(pos.x + last_layout.text_origin_x, pos.y + y_offset);
+                let adjusted_pos = point(pos.x + last_layout.text_origin_x, pos.y + top);
                 return (vi, sub_line_index, Some(adjusted_pos));
             }
-
-            y_offset += line.size(line_height).height + spacer_below;
         }
         (0, 0, None)
     }
@@ -3637,6 +3623,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             && self.content_height_f64() > f64::from(f32::from(self.input_bounds.size.height))
     }
 
+    /// A key moved the caret, so the scrollbar shows if the text follows it.
+    pub(in crate::input) fn note_key_scroll(&self, window: &Window, cx: &mut App) {
+        if self.is_multi_line()
+            && let Some(snapshot) = self.editor_scrollbar_snapshot.get()
+        {
+            crate::scroll_bounce::note_taken_scroll_in(snapshot.viewport(), window, cx);
+        }
+    }
+
     pub(super) fn effective_scroll_y_f64(&self) -> f64 {
         let handle_y = self.scroll_handle.offset().y;
         if handle_y != self.last_synced_handle_y.get() {
@@ -4057,6 +4052,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let range =
             text.clip_offset(range.start, Bias::Left)..text.clip_offset(range.end, Bias::Right);
         self.mode.adjust_bracket_matches(&range, new_text.len());
+        self.mode.adjust_bracket_pair_colors(&range, new_text.len());
         if self.undo_manager.has_suspended_steps()
             && (token_delta.is_some() || text.slice(range.clone()) != new_text)
         {
@@ -4306,6 +4302,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.text.replace(range.clone(), new_text);
             self.document_revision = self.document_revision.wrapping_add(1);
             self.mode.adjust_bracket_matches(&range, new_text.len());
+            self.mode.adjust_bracket_pair_colors(&range, new_text.len());
             if token_aware {
                 self.replay_tokens(
                     &raw_range,
@@ -4750,29 +4747,27 @@ impl<M: InputModeKind> InputBaseState<M> {
         // - included the scroll offset.
         let inner_position = position - bounds.origin - point(text_origin_x, px(0.));
 
-        let mut y_offset = last_layout.visible_top;
         // Position relative to the last line walked, kept for a pointer that ends up
         // below every line.
         let mut last_line_pos = None;
 
         // Traverse visible buffer lines (compact, no hidden entries)
-        for (vi, (line_layout, &buffer_line)) in last_layout
+        for (vi, ((line_layout, &buffer_line), (top, height))) in last_layout
             .lines
             .iter()
             .zip(last_layout.visible_buffer_lines.iter())
+            .zip(last_layout.row_extents())
             .enumerate()
         {
             let line_start_offset = last_layout.visible_line_byte_offsets[vi];
             let (spacer_above, spacer_below) = last_layout.spacers(vi);
-            y_offset += spacer_above;
-            let height = line_layout.size(line_height).height;
             let ghost_height = match last_layout.ghost_lines {
                 Some((ghost_row, ghost_height)) if ghost_row == buffer_line => ghost_height,
                 _ => px(0.),
             };
 
             // Calculate line origin for this display row
-            let line_origin = point(px(0.), y_offset);
+            let line_origin = point(px(0.), top);
             let mut pos = inner_position - line_origin;
             // A pointer on a spacer row, or on the ghost lines, is on the row
             // of text it stands beside.
@@ -4807,7 +4802,6 @@ impl<M: InputModeKind> InputBaseState<M> {
                 return (self.resolve_index(line_start_offset), false, 0);
             }
 
-            y_offset += height + ghost_height + spacer_below;
             last_line_pos = Some(pos);
         }
 
@@ -5062,9 +5056,13 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     /// Returns the true to let InputElement to render cursor, when Input is focused and current BlinkCursor is visible.
+    ///
+    /// A read-only input or textarea shows none, as nothing can be typed at it. A read-only code editor keeps it, as
+    /// commands start from it that change no text, like selecting the next occurrence.
     pub(crate) fn show_cursor(&self, window: &Window, cx: &App) -> bool {
         (self.focus_handle.is_focused(window) || M::is_context_menu_open(self, cx))
             && !self.disabled
+            && (!self.readonly || M::CODE_EDITOR)
             && self.blink_cursor.read(cx).visible()
             && window.is_window_active()
     }
@@ -6405,7 +6403,6 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         let mut start_origin = None;
         let mut end_origin = None;
         let text_origin = point(last_layout.text_origin_x, px(0.));
-        let mut y_offset = last_layout.visible_top;
 
         let start_row = self
             .text
@@ -6416,13 +6413,16 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .offset_to_point(range.end.min(self.text.len()))
             .row;
 
-        for (vi, line) in last_layout.lines.iter().enumerate() {
+        for (vi, (line, (top, _))) in last_layout
+            .lines
+            .iter()
+            .zip(last_layout.row_extents())
+            .enumerate()
+        {
             if start_origin.is_some() && end_origin.is_some() {
                 break;
             }
 
-            let (spacer_above, spacer_below) = last_layout.spacers(vi);
-            y_offset += spacer_above;
             let buffer_line = last_layout.visible_buffer_lines[vi];
             let index_offset = last_layout.visible_line_byte_offsets[vi];
 
@@ -6434,7 +6434,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 let p = line
                     .position_for_index(local_offset, last_layout, false)
                     .unwrap_or_else(|| point(px(0.), px(0.)));
-                start_origin = Some(p + point(px(0.), y_offset));
+                start_origin = Some(p + point(px(0.), top));
             }
 
             if end_origin.is_none() && buffer_line == end_row {
@@ -6445,10 +6445,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 let p = line
                     .position_for_index(local_offset, last_layout, false)
                     .unwrap_or_else(|| point(px(0.), px(0.)));
-                end_origin = Some(p + point(px(0.), y_offset));
+                end_origin = Some(p + point(px(0.), top));
             }
-
-            y_offset += line.size(line_height).height + spacer_below;
         }
 
         let start_origin = start_origin.or_else(|| {
@@ -6477,21 +6475,21 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let last_layout = self.last_layout.as_ref()?;
-        // The same origin as `resolve_mouse_position`: past the gutter, at the first
-        // visible line.
-        let inner_point = self.last_bounds?.localize(&point)?
-            - gpui::point(last_layout.text_origin_x, last_layout.visible_top);
+        // The same origin as `resolve_mouse_position`: past the gutter.
+        let inner_point =
+            self.last_bounds?.localize(&point)? - gpui::point(last_layout.text_origin_x, px(0.));
 
-        let mut line_top = px(0.);
-        for (vi, line) in last_layout.lines.iter().enumerate() {
-            let (spacer_above, spacer_below) = last_layout.spacers(vi);
-            line_top += spacer_above;
+        for (vi, (line, (top, _))) in last_layout
+            .lines
+            .iter()
+            .zip(last_layout.row_extents())
+            .enumerate()
+        {
             let offset = last_layout.visible_line_byte_offsets[vi];
-            let line_point = inner_point - gpui::point(px(0.), line_top);
+            let line_point = inner_point - gpui::point(px(0.), top);
             if let Some(utf8_index) = line.index_for_position(line_point, last_layout) {
                 return Some(self.offset_to_utf16(self.resolve_index(offset + utf8_index)));
             }
-            line_top += line.size(last_layout.line_height).height + spacer_below;
         }
 
         None
@@ -6509,6 +6507,21 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 impl<M: InputModeKind> Focusable for InputBaseState<M> {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// A key that moves the caret: the scrollbar shows if the text follows it.
+pub(in crate::input) fn by_key<M: InputModeKind, A>(
+    handler: impl Fn(&mut InputBaseState<M>, &A, &mut Window, &mut Context<InputBaseState<M>>),
+) -> impl Fn(&mut InputBaseState<M>, &A, &mut Window, &mut Context<InputBaseState<M>>) {
+    move |state, action, window, cx| {
+        let before = *state.active_selection();
+        handler(state, action, window, cx);
+        // A key that moved nothing may draw no frame to read the note, which
+        // would then claim a later scroll of the application.
+        if state.deferred_scroll_offset.is_some() || *state.active_selection() != before {
+            state.note_key_scroll(window, cx);
+        }
     }
 }
 
@@ -6588,7 +6601,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         let element = div()
             .id(EDITOR_ELEMENT_ID)
-            .key_context(CONTEXT)
+            .key_context(self.key_context())
             .when_some(self.accessibility.as_ref(), |this, accessibility| {
                 this.when_some(accessibility.role, |this, role| this.role(role))
                     .when_some(accessibility.label.clone(), |this, label| {
@@ -6718,33 +6731,41 @@ impl<M: InputModeKind> InputBaseState<M> {
                             .on_action(window.listener_for(&entity, InputBaseState::outdent_block))
                     })
             })
-            .on_action(window.listener_for(&entity, InputBaseState::left))
-            .on_action(window.listener_for(&entity, InputBaseState::right))
-            .on_action(window.listener_for(&entity, InputBaseState::select_left))
-            .on_action(window.listener_for(&entity, InputBaseState::select_right))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::left)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::right)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::select_left)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::select_right)))
             .when(self.is_multi_line(), |this| {
-                this.on_action(window.listener_for(&entity, InputBaseState::up))
-                    .on_action(window.listener_for(&entity, InputBaseState::down))
-                    .on_action(window.listener_for(&entity, InputBaseState::select_up))
-                    .on_action(window.listener_for(&entity, InputBaseState::select_down))
-                    .on_action(window.listener_for(&entity, InputBaseState::page_up))
-                    .on_action(window.listener_for(&entity, InputBaseState::page_down))
-                    .on_action(window.listener_for(&entity, InputBaseState::add_cursor_above))
-                    .on_action(window.listener_for(&entity, InputBaseState::add_cursor_below))
+                this.on_action(window.listener_for(&entity, by_key(InputBaseState::up)))
+                    .on_action(window.listener_for(&entity, by_key(InputBaseState::down)))
+                    .on_action(window.listener_for(&entity, by_key(InputBaseState::select_up)))
+                    .on_action(window.listener_for(&entity, by_key(InputBaseState::select_down)))
+                    .on_action(window.listener_for(&entity, by_key(InputBaseState::page_up)))
+                    .on_action(window.listener_for(&entity, by_key(InputBaseState::page_down)))
+                    .on_action(
+                        window.listener_for(&entity, by_key(InputBaseState::add_cursor_above)),
+                    )
+                    .on_action(
+                        window.listener_for(&entity, by_key(InputBaseState::add_cursor_below)),
+                    )
             })
             .on_action(window.listener_for(&entity, InputBaseState::on_action_select_all))
-            .on_action(window.listener_for(&entity, InputBaseState::select_to_start_of_line))
-            .on_action(window.listener_for(&entity, InputBaseState::select_to_end_of_line))
-            .on_action(window.listener_for(&entity, InputBaseState::select_to_previous_word))
-            .on_action(window.listener_for(&entity, InputBaseState::select_to_next_word))
-            .on_action(window.listener_for(&entity, InputBaseState::home))
-            .on_action(window.listener_for(&entity, InputBaseState::end))
-            .on_action(window.listener_for(&entity, InputBaseState::move_to_start))
-            .on_action(window.listener_for(&entity, InputBaseState::move_to_end))
-            .on_action(window.listener_for(&entity, InputBaseState::move_to_previous_word))
-            .on_action(window.listener_for(&entity, InputBaseState::move_to_next_word))
-            .on_action(window.listener_for(&entity, InputBaseState::select_to_start))
-            .on_action(window.listener_for(&entity, InputBaseState::select_to_end))
+            .on_action(
+                window.listener_for(&entity, by_key(InputBaseState::select_to_start_of_line)),
+            )
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::select_to_end_of_line)))
+            .on_action(
+                window.listener_for(&entity, by_key(InputBaseState::select_to_previous_word)),
+            )
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::select_to_next_word)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::home)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::end)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::move_to_start)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::move_to_end)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::move_to_previous_word)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::move_to_next_word)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::select_to_start)))
+            .on_action(window.listener_for(&entity, by_key(InputBaseState::select_to_end)))
             .on_action(window.listener_for(&entity, InputBaseState::show_character_palette))
             .on_action({
                 let entity = entity.clone();
@@ -9297,6 +9318,41 @@ mod tests {
                 assert!(!state.show_context_menu(window, cx));
             })
         });
+    }
+
+    #[gpui::test]
+    fn test_readonly_shows_a_caret_in_a_code_editor_only(cx: &mut TestAppContext) {
+        fn check<M: InputModeKind>(
+            view: InputView<M>,
+            shown_when_readonly: bool,
+            cx: &mut TestAppContext,
+        ) {
+            let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+            cx.update(|window, cx| {
+                window.activate_window();
+                view.input.update(cx, |state, cx| {
+                    state.set_value("hello", window, cx);
+                    state.focus(window, cx);
+                });
+            });
+            cx.run_until_parked();
+
+            for (readonly, shown) in [(false, true), (true, shown_when_readonly), (false, true)] {
+                cx.update(|window, cx| {
+                    view.input.update(cx, |state, cx| {
+                        state.set_readonly(readonly, cx);
+                        assert_eq!(state.show_cursor(window, cx), shown, "readonly: {readonly}");
+                        // The text can be selected and copied either way.
+                        state.select_all(window, cx);
+                        assert_eq!(state.selected_text().to_string(), "hello");
+                    });
+                });
+            }
+        }
+
+        check(InputView::build(cx, |state| state), false, cx);
+        check(InputView::build_textarea(cx, |state| state), false, cx);
+        check(InputView::build_editor(cx, |state| state), true, cx);
     }
 
     #[gpui::test]
@@ -14845,6 +14901,41 @@ mod tests {
         });
     }
 
+    /// On Windows, the press that activates a window reaches it before the
+    /// activation does, and GPUI reports an activation as a bounds change (#5353).
+    #[gpui::test]
+    fn test_drag_that_activates_the_window_selects(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "|alpha bravo charlie delta");
+        let (start, end) = view.input.read_with(&cx, |state, _| {
+            (
+                state.range_to_bounds(&(0..1)).unwrap().center(),
+                state.range_to_bounds(&(6..7)).unwrap().center(),
+            )
+        });
+        cx.deactivate_window();
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::default());
+        cx.update(|window, _| {
+            assert!(!window.is_window_active());
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(window.is_window_active()));
+        cx.simulate_mouse_move(end, MouseButton::Left, gpui::Modifiers::default());
+        view.input.read_with(&cx, |state, _| {
+            assert!(state.selecting);
+            assert!(!state.selected_value().is_empty());
+        });
+
+        // A new size still ends the drag: its release may be lost.
+        let size = cx.update(|window, _| window.bounds().size);
+        cx.simulate_resize(gpui::size(size.width + px(10.), size.height));
+        view.input
+            .read_with(&cx, |state, _| assert!(!state.selecting));
+    }
+
     #[gpui::test]
     fn test_alt_mouse_release_outside_editor_ends_column_selection(cx: &mut TestAppContext) {
         cx.update(crate::init);
@@ -16685,6 +16776,771 @@ mod tests {
         assert!(bracket_matches(input, &mut cx).is_empty());
     }
 
+    fn colored_brackets(
+        input: &Entity<EditorState>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(
+        Range<usize>,
+        crate::input::bracket_pair_colors::BracketColor,
+    )> {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(crate::input::bracket_pair_colors::UPDATE_DELAY);
+        cx.run_until_parked();
+        input.read_with(cx, |state, _| {
+            state
+                .colored_brackets(0..state.text.len())
+                .into_iter()
+                .map(|b| (b.range, b.color))
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_off_by_default_and_zero_work_when_off(cx: &mut TestAppContext) {
+        use crate::input::{
+            SyntaxContext, SyntaxContextProvider, bracket_pair_colors::BracketColor,
+        };
+        struct Counter(Rc<Cell<usize>>);
+        impl SyntaxContextProvider for Counter {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.set(self.0.get() + 1);
+                SyntaxContext::Code
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let queries = Rc::new(Cell::new(0));
+        input.update_in(&mut cx, |state, window, cx| {
+            // Disable match_brackets so only bracket_pair_colors could query the provider.
+            state.set_match_brackets(false, window, cx);
+            assert!(matches!(
+                state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_colors: false,
+                    bracket_pair_color_state: None,
+                    ..
+                }
+            ));
+            let builder_on = cx.new(|cx| EditorState::new(window, cx).bracket_pair_colors(true));
+            assert!(matches!(
+                builder_on.read(cx).mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_colors: true,
+                    ..
+                }
+            ));
+            set_test_syntax_provider(Rc::new(Counter(queries.clone())), cx);
+            window.activate_window();
+            state.focus(window, cx);
+        });
+
+        setup_cursors(&mut cx, input, "([{}])|");
+        input.update_in(&mut cx, |state, window, cx| {
+            state.replace_text_in_range(None, "()", window, cx);
+            state.apply_highlighter_fold_candidates(Vec::new(), cx);
+        });
+        assert!(colored_brackets(input, &mut cx).is_empty());
+        assert_eq!(queries.get(), 0, "no provider queries while off");
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: None,
+                    ..
+                }
+            ));
+        });
+
+        // Turning it on at runtime colors without needing another edit.
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_bracket_pair_colors(true, window, cx);
+        });
+        cx.run_until_parked();
+        let got = input.read_with(&cx, |state, _| {
+            state
+                .colored_brackets(0..state.text.len())
+                .into_iter()
+                .map(|b| (b.range, b.color))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            got,
+            vec![
+                (0..1, BracketColor::Nested(0)),
+                (1..2, BracketColor::Nested(1)),
+                (2..3, BracketColor::Nested(2)),
+                (3..4, BracketColor::Nested(2)),
+                (4..5, BracketColor::Nested(1)),
+                (5..6, BracketColor::Nested(0)),
+                (6..7, BracketColor::Nested(0)),
+                (7..8, BracketColor::Nested(0)),
+            ]
+        );
+        assert_ne!(queries.get(), 0);
+
+        // Turning it off clears state immediately and drops any pending task.
+        input.update_in(&mut cx, |state, window, cx| {
+            state.replace_text_in_range(None, "(", window, cx);
+        });
+        cx.run_until_parked();
+        queries.set(0);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_bracket_pair_colors(false, window, cx);
+            assert!(state.colored_brackets(0..state.text.len()).is_empty());
+            assert!(matches!(
+                state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: None,
+                    ..
+                }
+            ));
+        });
+        assert!(colored_brackets(input, &mut cx).is_empty());
+        assert_eq!(queries.get(), 0, "turning off cancelled pending task");
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_strings_comments_unmatched_and_highlighter(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::input::{
+            BracketPair, HighlightStyleResolver, InputEdit, InputHighlighter, SyntaxContext,
+            SyntaxContextProvider, bracket_pair_colors::BracketColor, set_language_config,
+        };
+        use std::cell::RefCell;
+
+        struct DynamicTree(Rc<RefCell<Option<Vec<(Range<usize>, SyntaxContext)>>>>);
+        impl InputHighlighter for DynamicTree {
+            fn language(&self) -> SharedString {
+                "dynamic".into()
+            }
+
+            fn update(
+                &mut self,
+                _: Option<InputEdit>,
+                _: &Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut Context<EditorState>,
+            ) {
+            }
+
+            fn styles(
+                &self,
+                range: &Range<usize>,
+                _: &dyn HighlightStyleResolver,
+            ) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
+                vec![(range.clone(), gpui::HighlightStyle::default())]
+            }
+
+            fn fold_ranges(&self, _: &Rope) -> Vec<crate::input::FoldRange> {
+                Vec::new()
+            }
+
+            fn syntax_contexts(
+                &self,
+                range: &Range<usize>,
+            ) -> Option<Vec<(Range<usize>, SyntaxContext)>> {
+                let contexts = self.0.borrow();
+                let contexts = contexts.as_ref()?;
+                Some(
+                    contexts
+                        .iter()
+                        .filter_map(|(r, ctx)| {
+                            let clipped = r.start.max(range.start)..r.end.min(range.end);
+                            (!clipped.is_empty()).then_some((clipped, *ctx))
+                        })
+                        .collect(),
+                )
+            }
+        }
+
+        struct CountingCode(Rc<Cell<usize>>);
+        impl SyntaxContextProvider for CountingCode {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.set(self.0.get() + 1);
+                SyntaxContext::Code
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let tree: Rc<RefCell<Option<Vec<(Range<usize>, SyntaxContext)>>>> =
+            Rc::new(RefCell::new(None));
+        let queries = Rc::new(Cell::new(0));
+
+        let install = |state: &mut EditorState,
+                       tree: &Rc<RefCell<Option<Vec<(Range<usize>, SyntaxContext)>>>>,
+                       cx: &mut Context<EditorState>| {
+            let tree = tree.clone();
+            state.set_highlighter_factory(
+                Rc::new(move |_| Some(Box::new(DynamicTree(tree.clone())))),
+                cx,
+            );
+        };
+
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            set_test_syntax_provider(Rc::new(CountingCode(queries.clone())), cx);
+            install(state, &tree, cx);
+        });
+
+        // `("(" /* ) */ )]` — byte indices:
+        // 0:`(`, 1..4:`"("`, 5..12:`/* ) */`, 13:`)`, 14:`]`
+        setup_cursors(&mut cx, input, r#"("(" /* ) */ )]|"#);
+        // Before the highlighter tree arrives, fallback provider says everything is Code.
+        let before_tree = colored_brackets(input, &mut cx);
+        assert_eq!(before_tree.len(), 5);
+        assert_ne!(queries.take(), 0);
+
+        // Background parse completes with string at 1..4 and comment at 5..12.
+        *tree.borrow_mut() = Some(vec![
+            (1..4, SyntaxContext::String),
+            (5..12, SyntaxContext::Comment),
+        ]);
+        input.update_in(&mut cx, |state, _, cx| {
+            state.apply_highlighter_fold_candidates(Vec::new(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (0..1, BracketColor::Nested(0)),
+                (13..14, BracketColor::Nested(0)),
+                (14..15, BracketColor::Unmatched),
+            ]
+        );
+        assert_eq!(queries.get(), 0, "highlighter answered without provider");
+
+        // Changing language config updates rules on next sync.
+        input.update_in(&mut cx, |state, window, cx| {
+            set_language_config(
+                "words",
+                LanguageConfig::default().brackets([BracketPair::new("begin", "end")]),
+                cx,
+            );
+            state.set_highlighter("words", cx);
+            state.set_value("begin begin end end", window, cx);
+        });
+        *tree.borrow_mut() = Some(Vec::new());
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (0..5, BracketColor::Nested(0)),
+                (6..11, BracketColor::Nested(1)),
+                (12..15, BracketColor::Nested(1)),
+                (16..19, BracketColor::Nested(0)),
+            ]
+        );
+
+        // Empty brackets config yields nothing.
+        input.update_in(&mut cx, |_, _, cx| {
+            set_language_config("words", LanguageConfig::default().brackets([]), cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(colored_brackets(input, &mut cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_invalidates_cache_when_language_provider_changes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::input::{
+            SyntaxContext, SyntaxContextProvider, bracket_pair_colors::BracketColor,
+        };
+
+        struct AllCode;
+        impl SyntaxContextProvider for AllCode {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                SyntaxContext::Code
+            }
+        }
+
+        struct FirstByteComment;
+        impl SyntaxContextProvider for FirstByteComment {
+            fn context_at(&self, _: &ropey::Rope, offset: usize) -> SyntaxContext {
+                if offset == 0 {
+                    SyntaxContext::Comment
+                } else {
+                    SyntaxContext::Code
+                }
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            set_test_syntax_provider(Rc::new(AllCode), cx);
+            state.set_value("()", window, cx);
+        });
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (0..1, BracketColor::Nested(0)),
+                (1..2, BracketColor::Nested(0)),
+            ]
+        );
+
+        // Replacing the provider with one that keeps the exact same brackets
+        // configuration but classifies byte 0 as a comment must invalidate
+        // the cached tokens.
+        input.update_in(&mut cx, |_, _, cx| {
+            set_test_syntax_provider(Rc::new(FirstByteComment), cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![(1..2, BracketColor::Unmatched)]
+        );
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_edits_above_visible_rows_debounce_and_limits(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::input::bracket_pair_colors::{BracketColor, UPDATE_DELAY};
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            window.activate_window();
+            state.focus(window, cx);
+        });
+
+        // Build a multi-chunk document (> 8 KB) so line 0 sits in chunk 0 and the
+        // tail sits in a later chunk strictly below it.
+        let filler = "let x = 1;\n".repeat(900); // ~9,900 bytes (> 2 chunks)
+        let tail = "fn tail() { let v = [1]; }\n";
+        let doc = format!("// top\n{filler}{tail}");
+        let tail_start = doc.len() - tail.len();
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value(doc, window, cx);
+        });
+        cx.run_until_parked();
+
+        let tail_colors = |cx: &mut VisualTestContext, offset_shift: isize| {
+            let start = (tail_start as isize + offset_shift) as usize;
+            input.read_with(cx, |state, _| {
+                state
+                    .colored_brackets(start..state.text.len())
+                    .into_iter()
+                    .map(|b| (b.range.start - start, b.color))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // Initially top has no open brace, so tail's `()` and `{}` are at depth 0, `[]` at depth 1.
+        assert_eq!(
+            tail_colors(&mut cx, 0),
+            vec![
+                (7, BracketColor::Nested(0)),  // `(`
+                (8, BracketColor::Nested(0)),  // `)`
+                (10, BracketColor::Nested(0)), // `{`
+                (20, BracketColor::Nested(1)), // `[`
+                (22, BracketColor::Nested(1)), // `]`
+                (25, BracketColor::Nested(0)), // `}`
+            ]
+        );
+
+        // Insert `{` at byte 0 (well above the tail chunk!).
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(0..0, cx);
+            state.replace_text_in_range(None, "{", window, cx);
+        });
+        cx.run_until_parked();
+        // Before UPDATE_DELAY elapses, the cached visible brackets shifted cleanly
+        // without re-lexing on the typing path.
+        assert_eq!(
+            tail_colors(&mut cx, 1),
+            vec![
+                (7, BracketColor::Nested(0)),
+                (8, BracketColor::Nested(0)),
+                (10, BracketColor::Nested(0)),
+                (20, BracketColor::Nested(1)),
+                (22, BracketColor::Nested(1)),
+                (25, BracketColor::Nested(0)),
+            ]
+        );
+
+        // After UPDATE_DELAY, chunk 0 re-lexes and shifts the tail's nesting depth by +1!
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(
+            tail_colors(&mut cx, 1),
+            vec![
+                (7, BracketColor::Nested(1)),
+                (8, BracketColor::Nested(1)),
+                (10, BracketColor::Nested(1)),
+                (20, BracketColor::Nested(2)),
+                (22, BracketColor::Nested(2)),
+                (25, BracketColor::Nested(1)),
+            ]
+        );
+
+        // Deleting that `{` at byte 0 restores the tail's nesting depth back to 0/1.
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(0..1, cx);
+            state.replace_text_in_range(None, "", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(
+            tail_colors(&mut cx, 0),
+            vec![
+                (7, BracketColor::Nested(0)),
+                (8, BracketColor::Nested(0)),
+                (10, BracketColor::Nested(0)),
+                (20, BracketColor::Nested(1)),
+                (22, BracketColor::Nested(1)),
+                (25, BracketColor::Nested(0)),
+            ]
+        );
+
+        // Masked state suppresses bracket pair styles, and documents above
+        // MAX_DOCUMENT_BYTES are skipped cleanly and recover when shrunk.
+        input.update_in(&mut cx, |state, _, _| {
+            state.masked = true;
+            assert!(
+                state
+                    .bracket_pair_highlight_styles(&[0..state.text.len()])
+                    .is_empty()
+            );
+            state.masked = false;
+        });
+
+        let oversized = "()".repeat(crate::input::bracket_pair_colors::MAX_DOCUMENT_BYTES / 2 + 1);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value(oversized, window, cx);
+        });
+        assert!(colored_brackets(input, &mut cx).is_empty());
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: None,
+                    ..
+                }
+            ));
+        });
+
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value("([])", window, cx);
+        });
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (0..1, BracketColor::Nested(0)),
+                (1..2, BracketColor::Nested(1)),
+                (2..3, BracketColor::Nested(1)),
+                (3..4, BracketColor::Nested(0)),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_stops_when_provider_is_late(cx: &mut TestAppContext) {
+        use crate::input::{SyntaxContext, SyntaxContextProvider};
+
+        struct Slow(gpui::BackgroundExecutor, Rc<Cell<u64>>);
+        impl SyntaxContextProvider for Slow {
+            fn context_at(&self, _: &ropey::Rope, _: usize) -> SyntaxContext {
+                self.0.advance_clock(Duration::from_millis(self.1.get()));
+                SyntaxContext::Code
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let slow = Slow(cx.executor(), Rc::new(Cell::new(5)));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            set_test_syntax_provider(Rc::new(slow), cx);
+        });
+        setup_cursors(&mut cx, input, "([{}])|");
+        // Provider exceeds LEX_BUDGET (4 ms) on the first chunk; gives up without spinning.
+        assert!(colored_brackets(input, &mut cx).is_empty());
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                &state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: Some(bp),
+                    ..
+                } if bp.task.is_none()
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_closing_multiline_comment_in_later_chunk_invalidates_earlier_chunks(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::input::{
+            HighlightStyleResolver, InputEdit, InputHighlighter, SyntaxContext,
+            bracket_pair_colors::{BracketColor, UPDATE_DELAY},
+        };
+        use std::cell::RefCell;
+
+        struct DynamicTree(Rc<RefCell<Vec<(Range<usize>, SyntaxContext)>>>);
+        impl InputHighlighter for DynamicTree {
+            fn language(&self) -> SharedString {
+                "rust".into()
+            }
+
+            fn update(
+                &mut self,
+                _: Option<InputEdit>,
+                _: &Rope,
+                _: bool,
+                _: &mut Window,
+                _: &mut Context<EditorState>,
+            ) {
+            }
+
+            fn styles(
+                &self,
+                range: &Range<usize>,
+                _: &dyn HighlightStyleResolver,
+            ) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
+                vec![(range.clone(), gpui::HighlightStyle::default())]
+            }
+
+            fn fold_ranges(&self, _: &Rope) -> Vec<crate::input::FoldRange> {
+                Vec::new()
+            }
+
+            fn syntax_contexts(
+                &self,
+                range: &Range<usize>,
+            ) -> Option<Vec<(Range<usize>, SyntaxContext)>> {
+                let contexts = self.0.borrow();
+                Some(
+                    contexts
+                        .iter()
+                        .filter_map(|(r, ctx)| {
+                            let clipped = r.start.max(range.start)..r.end.min(range.end);
+                            (!clipped.is_empty()).then_some((clipped, *ctx))
+                        })
+                        .collect(),
+                )
+            }
+        }
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let tree: Rc<RefCell<Vec<(Range<usize>, SyntaxContext)>>> = Rc::new(RefCell::new(vec![]));
+        let tree_for_factory = tree.clone();
+
+        // Multi-chunk document (> 8 KiB) matching tree-sitter-rust on an unclosed `/*`.
+        let header = "fn main() {\n    /*\n    call(123);\n";
+        let comment_start = header.find("/*").unwrap();
+        let call_open = header.find("(123)").unwrap();
+        let call_close = call_open + 4;
+        let body = "    let x = 1;\n".repeat(550);
+        let doc = format!("{header}{body}");
+
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            state.set_highlighter_factory(
+                Rc::new(move |_| Some(Box::new(DynamicTree(tree_for_factory.clone())))),
+                cx,
+            );
+            state.set_highlighter("rust", cx);
+            state.set_value(doc, window, cx);
+        });
+        cx.run_until_parked();
+
+        let header_brackets = |cx: &mut VisualTestContext| {
+            input.read_with(cx, |state, _| {
+                state
+                    .colored_brackets(0..header.len())
+                    .into_iter()
+                    .map(|b| (b.range, b.color))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // Before `*/` is typed, `/*` is unclosed so `call(123)` is in Code and colored.
+        assert!(
+            header_brackets(&mut cx)
+                .iter()
+                .any(|(r, c)| *r == (call_open..call_open + 1) && *c == BracketColor::Nested(1)),
+            "call(123) should be colored before block comment is closed"
+        );
+
+        // Append `*/\n}\n` in the last chunk. Advance UPDATE_DELAY first so the
+        // edited chunk lexes against the stale tree (clearing `dirty` while
+        // keeping `tree_stale = true`), then deliver the background parse tree.
+        let eof = input.read_with(&cx, |state, _| state.text.len());
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(eof..eof, cx);
+            state.replace_text_in_range(None, "*/\n}\n", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+
+        // Background parse finishes: `comment_start..eof + 2` is now a block comment.
+        *tree.borrow_mut() = vec![(comment_start..eof + 2, SyntaxContext::Comment)];
+        input.update_in(&mut cx, |state, _, cx| {
+            state.apply_highlighter_fold_candidates(Vec::new(), cx);
+        });
+        cx.run_until_parked();
+
+        let after_close = header_brackets(&mut cx);
+        assert!(
+            !after_close.iter().any(
+                |(r, _)| *r == (call_open..call_open + 1) || *r == (call_close..call_close + 1)
+            ),
+            "call(123) in chunk 0 must not remain colored once `*/` closes the block comment in a later chunk: {after_close:?}"
+        );
+
+        // Deleting `*/` in the last chunk (with synchronous tree update) must
+        // propagate backward and restore coloring on `call(123)` in chunk 0.
+        *tree.borrow_mut() = Vec::new();
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(eof..eof + 2, cx);
+            state.replace_text_in_range(None, "", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+
+        let after_reopen = header_brackets(&mut cx);
+        assert!(
+            after_reopen
+                .iter()
+                .any(|(r, c)| *r == (call_open..call_open + 1) && *c == BracketColor::Nested(1)),
+            "call(123) in chunk 0 must regain color once `*/` is deleted in a later chunk: {after_reopen:?}"
+        );
+
+        // Multi-line string closing delimiter across chunks behaves symmetrically.
+        let str_header = "let s = \"hello (1)\n";
+        let str_start = str_header.find('"').unwrap();
+        let str_open = str_header.find("(1)").unwrap();
+        let str_doc = format!("{str_header}{body}");
+        *tree.borrow_mut() = Vec::new();
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value(str_doc, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            input
+                .read_with(&cx, |state, _| state.colored_brackets(0..str_header.len()))
+                .iter()
+                .any(|b| b.range == (str_open..str_open + 1)),
+            "(1) should be colored while multi-line string is unclosed"
+        );
+
+        let str_eof = input.read_with(&cx, |state, _| state.text.len());
+        *tree.borrow_mut() = vec![(str_start..str_eof + 1, SyntaxContext::String)];
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(str_eof..str_eof, cx);
+            state.replace_text_in_range(None, "\";\n", window, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(UPDATE_DELAY);
+        cx.run_until_parked();
+        assert!(
+            input
+                .read_with(&cx, |state, _| state.colored_brackets(0..str_header.len()))
+                .is_empty(),
+            "(1) in chunk 0 must clear once closing quote is typed in a later chunk"
+        );
+
+        // Removing the outer closer changes the last boundary to code. The
+        // first boundary remains inside the nested comment in both trees.
+        let body = "    let x = 1;\n".repeat(300);
+        let doc = format!("/* (1) /* inner\n{body}*/\n{body}*/");
+        let inner = doc.find("/* inner").unwrap()..doc.find("*/").unwrap() + 2;
+        let closer = doc.len() - 2;
+        *tree.borrow_mut() = vec![(0..doc.len(), SyntaxContext::Comment)];
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_value(doc, window, cx);
+        });
+        assert!(colored_brackets(input, &mut cx).is_empty());
+
+        *tree.borrow_mut() = vec![(inner, SyntaxContext::Comment)];
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_selected_range(closer..closer + 2, cx);
+            state.replace_text_in_range(None, "", window, cx);
+        });
+        assert_eq!(
+            colored_brackets(input, &mut cx),
+            vec![
+                (3..4, BracketColor::Nested(0)),
+                (5..6, BracketColor::Nested(0)),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn test_bracket_pair_colors_defers_chunk_partitioning_out_of_prepaint(cx: &mut TestAppContext) {
+        use crate::input::bracket_pair_colors::BracketColor;
+
+        let view = InputView::<EditorMode>::new(cx);
+        let input = &view.input;
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let doc = format!("({})\n", "a".repeat(20_000));
+        input.update_in(&mut cx, |state, window, cx| {
+            state.set_match_brackets(false, window, cx);
+            state.set_bracket_pair_colors(true, window, cx);
+            state.set_value(doc.clone(), window, cx);
+        });
+
+        // Draw once without draining spawned tasks: prepaint schedules the async
+        // task instead of partitioning chunks synchronously on the layout path.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                &state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: Some(bp),
+                    ..
+                } if bp.chunks_is_empty() && bp.task.is_some()
+            ));
+        });
+
+        // Draining the async task partitions chunks and resolves colors.
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| {
+            assert!(matches!(
+                &state.mode,
+                LayoutMode::CodeEditor {
+                    bracket_pair_color_state: Some(bp),
+                    ..
+                } if !bp.chunks_is_empty()
+            ));
+            let colored: Vec<(Range<usize>, BracketColor)> = state
+                .colored_brackets(0..state.text.len())
+                .into_iter()
+                .map(|b| (b.range, b.color))
+                .collect();
+            assert_eq!(
+                colored,
+                vec![
+                    (0..1, BracketColor::Nested(0)),
+                    (doc.len() - 2..doc.len() - 1, BracketColor::Nested(0)),
+                ]
+            );
+        });
+    }
+
     #[gpui::test]
     fn test_auto_close_before_is_language_configurable(cx: &mut TestAppContext) {
         let view = InputView::<EditorMode>::new(cx);
@@ -17729,6 +18585,124 @@ mod tests {
             });
         });
         assert_cursors(&mut cx, &input, "|1\n|2");
+    }
+
+    #[gpui::test]
+    fn test_accepts_tab_false_propagates_tab_and_shift_tab_for_focus_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::input::TextareaState;
+
+        struct FormView {
+            before: FocusHandle,
+            textarea: Entity<TextareaState>,
+            after: FocusHandle,
+        }
+
+        impl Render for FormView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .tab_group()
+                    .size_full()
+                    .child(div().id("before").track_focus(&self.before))
+                    .child(self.textarea.clone())
+                    .child(div().id("after").track_focus(&self.after))
+            }
+        }
+
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let textarea = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .default_value("  hello")
+                        .accepts_tab(false)
+                });
+                FormView {
+                    before: cx.focus_handle().tab_stop(true),
+                    textarea,
+                    after: cx.focus_handle().tab_stop(true),
+                }
+            });
+            crate::Root::new(view, window, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let (before, textarea, after) = cx.update(|window, cx| {
+            let root = crate::Root::read(window, cx);
+            let form = root
+                .view()
+                .clone()
+                .downcast::<FormView>()
+                .expect("form view");
+            let form = form.read(cx);
+            (
+                form.before.clone(),
+                form.textarea.clone(),
+                form.after.clone(),
+            )
+        });
+
+        // Tab moves focus forward instead of indenting or inserting a literal tab.
+        cx.update(|window, cx| {
+            textarea.update(cx, |state, cx| {
+                state.set_indent_with_tab(false, cx);
+                state.focus(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(after.is_focused(window)));
+        textarea.read_with(cx, |state, _| assert_eq!(state.value(), "  hello"));
+
+        // Shift-Tab moves focus backward instead of outdenting.
+        cx.update(|window, cx| {
+            textarea.update(cx, |state, cx| state.focus(window, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(before.is_focused(window)));
+        textarea.read_with(cx, |state, _| assert_eq!(state.value(), "  hello"));
+
+        // Re-enabling accepts_tab restores Tab editing at runtime.
+        cx.update(|window, cx| {
+            textarea.update(cx, |state, cx| {
+                state.set_accepts_tab(true, cx);
+                state.set_indent_with_tab(true, cx);
+                state.focus(window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        textarea.read_with(cx, |state, _| {
+            assert_eq!(state.value(), "    hello");
+        });
+    }
+
+    #[gpui::test]
+    fn test_accepts_tab_false_keeps_explicit_block_indent_shortcuts(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        setup_cursors(&mut cx, &input, "|hello");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_accepts_tab(false, cx);
+                state.indent_block(&Indent, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "  |hello");
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.outdent_block(&Outdent, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &input, "|hello");
     }
 
     #[gpui::test]
@@ -19112,6 +20086,26 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
         }
     }
 
+    /// Whether the Tab and Shift-Tab keys edit text instead of propagating for
+    /// focus navigation.
+    ///
+    /// When `false`, inline `Tab` and `Shift-Tab` propagate to ancestor focus
+    /// handlers (such as [`crate::Root`]) instead of indenting, outdenting, or
+    /// inserting a literal tab, while explicit block-indent shortcuts continue
+    /// to work. Defaults to `true`.
+    pub fn accepts_tab(mut self, accepts_tab: bool) -> Self {
+        self.accepts_tab = accepts_tab;
+        self
+    }
+
+    /// See [`Self::accepts_tab`].
+    pub fn set_accepts_tab(&mut self, accepts_tab: bool, cx: &mut Context<Self>) {
+        if self.accepts_tab != accepts_tab {
+            self.accepts_tab = accepts_tab;
+            cx.notify();
+        }
+    }
+
     /// Set how soft-wrapped continuation lines are indented, default is [`WrappingIndent::Same`]
     #[doc(hidden)]
     pub fn wrapping_indent(mut self, wrapping_indent: WrappingIndent) -> Self {
@@ -19541,5 +20535,36 @@ impl InputBaseState<crate::input::EditorMode> {
     pub fn set_smart_indent(&mut self, smart_indent: bool, _: &mut Window, cx: &mut Context<Self>) {
         self.mode.set_smart_indent(smart_indent);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod key_binding_tests {
+    use super::*;
+    use gpui::{OperatingSystem, PlatformInfo, PlatformTarget, TestAppContext};
+
+    #[gpui::test]
+    fn a_browser_takes_the_visitors_keys(cx: &mut TestAppContext) {
+        for (os, key) in [
+            (OperatingSystem::Mac, "cmd-a"),
+            (OperatingSystem::Windows, "ctrl-a"),
+            (OperatingSystem::Linux, "ctrl-a"),
+        ] {
+            cx.set_platform_info(PlatformInfo {
+                os,
+                target: PlatformTarget::Web,
+            });
+            cx.update(|cx| {
+                cx.clear_key_bindings();
+                init(cx);
+                let expected = gpui::Keystroke::parse(key).unwrap();
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                let bound = keymap.bindings_for_action(&SelectAll).last().unwrap();
+                let stroke = gpui::AsKeystroke::as_keystroke(&bound.keystrokes()[0]);
+                assert_eq!(stroke.key, expected.key, "{os:?}");
+                assert_eq!(stroke.modifiers, expected.modifiers, "{os:?}");
+            });
+        }
     }
 }

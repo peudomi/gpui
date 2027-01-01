@@ -13,7 +13,7 @@ use crate::{
     TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
 use gpui_util::canonical_float_bits;
-use refineable::Refineable;
+use refineable::{IsEmpty, Refineable};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +40,7 @@ impl ObjectFit {
     ) -> Bounds<Pixels> {
         self.fit(
             bounds,
-            image_size.map(|dimension| Pixels::from(u32::from(dimension))),
+            image_size.map(|dimension| Pixels::from(dimension.0.max(0) as f32)),
         )
     }
 
@@ -48,6 +48,15 @@ impl ObjectFit {
     pub(crate) fn fit(&self, bounds: Bounds<Pixels>, image_size: Size<Pixels>) -> Bounds<Pixels> {
         let image_ratio = image_size.width / image_size.height;
         let bounds_ratio = bounds.size.width / bounds.size.height;
+
+        // Zero, negative, or non-finite dimensions make a ratio non-positive or non-finite.
+        let is_degenerate = |ratio: f32| !ratio.is_finite() || ratio <= 0.0;
+        if is_degenerate(image_ratio) || is_degenerate(bounds_ratio) {
+            return Bounds {
+                origin: bounds.origin,
+                size: size(px(0.), px(0.)),
+            };
+        }
 
         match self {
             ObjectFit::Fill => bounds,
@@ -324,6 +333,18 @@ pub struct Style {
 }
 
 impl StyleRefinement {
+    /// Whether nothing before paint, such as layout or the text color that children inherit, would
+    /// change by applying this refinement to an element.
+    pub(crate) fn only_affects_paint(&self) -> bool {
+        // Clear the properties known to be paint-only, so that any others count as affecting more.
+        let mut other = self.clone();
+        other.background = None;
+        other.border_color = None;
+        other.box_shadow = None;
+        other.mouse_cursor = None;
+        other.is_empty()
+    }
+
     /// The grid location of this element
     pub fn grid_location_mut(&mut self) -> &mut GridLocation {
         self.grid_location.get_or_insert_default()
@@ -670,13 +691,13 @@ impl Style {
                     (true, true) => return None,
                     // x visible, y hidden
                     (true, false) => Bounds::from_corners(
-                        point(min.x, bounds.origin.y),
-                        point(max.x, bounds.bottom_right().y),
+                        point(bounds.origin.x, min.y),
+                        point(bounds.bottom_right().x, max.y),
                     ),
                     // x hidden, y visible
                     (false, true) => Bounds::from_corners(
-                        point(bounds.origin.x, min.y),
-                        point(bounds.bottom_right().x, max.y),
+                        point(min.x, bounds.origin.y),
+                        point(max.x, bounds.bottom_right().y),
                     ),
                     // both hidden
                     (false, false) => Bounds::from_corners(min, max),
@@ -1445,6 +1466,276 @@ mod tests {
         assert_eq!(
             Some(FontWeight::SEMIBOLD),
             style.text_style().unwrap().font_weight
+        );
+    }
+
+    /// Degenerate dimensions (zero, negative, NaN, infinite) must yield an
+    /// empty rect at the bounds origin instead of NaN or infinite bounds.
+    fn assert_empty_at_origin(bounds: Bounds<Pixels>, origin: Point<Pixels>, context: &str) {
+        assert_eq!(
+            bounds.origin, origin,
+            "{context}: expected origin {origin:?}, got {:?}",
+            bounds.origin
+        );
+        assert_eq!(
+            bounds.size,
+            size(px(0.), px(0.)),
+            "{context}: expected zero size, got {:?}",
+            bounds.size
+        );
+    }
+
+    #[test]
+    fn object_fit_zero_image_dimensions_yield_empty_bounds() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            let result = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(0)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image=(0,0)"));
+
+            let result = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(100)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image=(0,100)"));
+
+            let result = fit.get_bounds(bounds, size(DevicePixels(100), DevicePixels(0)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image=(100,0)"));
+        }
+    }
+
+    #[test]
+    fn object_fit_zero_bounds_dimensions_yield_empty_bounds() {
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+        let image_size = size(DevicePixels(100), DevicePixels(100));
+
+        for (name, fit) in fits {
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(0.), px(0.)));
+            let result = fit.get_bounds(bounds, image_size);
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} bounds=(0,0)"));
+
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(0.), px(100.)));
+            let result = fit.get_bounds(bounds, image_size);
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} bounds=(0,100)"));
+
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(0.)));
+            let result = fit.get_bounds(bounds, image_size);
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} bounds=(100,0)"));
+        }
+    }
+
+    #[test]
+    fn object_fit_negative_device_pixels_are_clamped_to_zero() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            // Negative dimensions must behave identically to zero dimensions,
+            // not wrap around to huge positive values via u32 conversion.
+            let negative = fit.get_bounds(bounds, size(DevicePixels(-10), DevicePixels(100)));
+            let zero = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(100)));
+            assert_eq!(
+                negative, zero,
+                "{name}: DevicePixels(-10) should clamp to 0, not wrap via u32"
+            );
+
+            let negative = fit.get_bounds(bounds, size(DevicePixels(100), DevicePixels(-10)));
+            let zero = fit.get_bounds(bounds, size(DevicePixels(100), DevicePixels(0)));
+            assert_eq!(
+                negative, zero,
+                "{name}: DevicePixels(-10) height should clamp to 0"
+            );
+
+            let negative = fit.get_bounds(bounds, size(DevicePixels(-10), DevicePixels(-10)));
+            let zero = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(0)));
+            assert_eq!(
+                negative, zero,
+                "{name}: both negative should clamp to (0,0)"
+            );
+        }
+    }
+
+    #[test]
+    fn object_fit_non_finite_dimensions_yield_empty_bounds() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            let result = fit.fit(bounds, size(px(f32::NAN), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width NaN"));
+
+            let result = fit.fit(bounds, size(px(100.), px(f32::NAN)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image height NaN"));
+
+            let result = fit.fit(bounds, size(px(f32::INFINITY), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width inf"));
+
+            let result = fit.fit(bounds, size(px(100.), px(f32::INFINITY)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image height inf"));
+
+            let result = fit.fit(bounds, size(px(f32::NEG_INFINITY), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width -inf"));
+
+            let nan_bounds = Bounds::new(point(px(10.), px(20.)), size(px(f32::NAN), px(100.)));
+            let result = fit.fit(nan_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                nan_bounds.origin,
+                &format!("{name} bounds width NaN"),
+            );
+
+            let inf_bounds =
+                Bounds::new(point(px(10.), px(20.)), size(px(100.), px(f32::INFINITY)));
+            let result = fit.fit(inf_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                inf_bounds.origin,
+                &format!("{name} bounds height inf"),
+            );
+        }
+    }
+
+    #[test]
+    fn object_fit_negative_pixels_dimensions_yield_empty_bounds() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            let result = fit.fit(bounds, size(px(-10.), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width -10"));
+
+            let result = fit.fit(bounds, size(px(100.), px(-10.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image height -10"));
+
+            let neg_bounds = Bounds::new(point(px(10.), px(20.)), size(px(-10.), px(100.)));
+            let result = fit.fit(neg_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                neg_bounds.origin,
+                &format!("{name} bounds width -10"),
+            );
+
+            let neg_bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(-10.)));
+            let result = fit.fit(neg_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                neg_bounds.origin,
+                &format!("{name} bounds height -10"),
+            );
+        }
+    }
+
+    #[test]
+    fn object_fit_valid_dimensions_unchanged() {
+        // Verify the fix doesn't change behavior for valid inputs.
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+
+        // Contain: 200x100 image in 100x100 bounds -> 100x50 centered vertically.
+        let result =
+            ObjectFit::Contain.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(100.), px(50.)));
+        assert_eq!(result.origin, point(px(0.), px(25.)));
+
+        // Cover: 200x100 image in 100x100 bounds -> 200x100 centered horizontally.
+        let result =
+            ObjectFit::Cover.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(200.), px(100.)));
+        assert_eq!(result.origin, point(px(-50.), px(0.)));
+
+        // Fill: always returns bounds.
+        let result = ObjectFit::Fill.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result, bounds);
+
+        // None: returns image size at bounds origin.
+        let result = ObjectFit::None.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(200.), px(100.)));
+        assert_eq!(result.origin, point(px(0.), px(0.)));
+
+        // ScaleDown: image smaller than bounds -> original size centered.
+        let result =
+            ObjectFit::ScaleDown.get_bounds(bounds, size(DevicePixels(50), DevicePixels(50)));
+        assert_eq!(result.size, size(px(50.), px(50.)));
+        assert_eq!(result.origin, point(px(25.), px(25.)));
+
+        // ScaleDown: image larger than bounds -> scales down like Contain.
+        let result =
+            ObjectFit::ScaleDown.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(100.), px(50.)));
+        assert_eq!(result.origin, point(px(0.), px(25.)));
+    }
+
+    #[crate::test]
+    fn borders_inset_only_the_clipped_axis(cx: &mut crate::TestAppContext) {
+        use crate::{AvailableSpace, IntoElement as _, ParentElement as _, canvas, div};
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = cx.add_empty_window();
+        let mut child_mask = |style: fn(crate::Div) -> crate::Div| {
+            let mask = Rc::new(Cell::new(None));
+            let painted = mask.clone();
+            cx.draw(
+                Point::default(),
+                size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                move |_, _| {
+                    style(div())
+                        .size(px(100.))
+                        .border_t(px(1.))
+                        .border_r(px(2.))
+                        .border_b(px(3.))
+                        .border_l(px(4.))
+                        .border_color(red())
+                        .child(canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| painted.set(Some(window.content_mask().bounds)),
+                        ))
+                        .into_any_element()
+                },
+            );
+            mask.get().expect("the child should paint")
+        };
+        let corners = |left, top, right, bottom| {
+            Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)))
+        };
+
+        assert_eq!(
+            child_mask(|div| div.overflow_y_hidden()),
+            corners(0., 1., 100., 97.)
+        );
+        assert_eq!(
+            child_mask(|div| div.overflow_x_hidden()),
+            corners(4., 0., 98., 100.)
+        );
+        assert_eq!(
+            child_mask(|div| div.overflow_hidden()),
+            corners(4., 1., 98., 97.)
         );
     }
 }

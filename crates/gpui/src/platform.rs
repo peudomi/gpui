@@ -93,7 +93,7 @@ use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 use anyhow::bail;
 use futures::channel::oneshot;
-use gpui_scheduler::{Instant, Runnable, RunnableMeta};
+use gpui_scheduler::{Instant, ParkGuard, Runnable, RunnableMeta};
 use gpui_util::collections::FxHashMap;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
@@ -117,6 +117,20 @@ use std::{
 };
 use strum::EnumIter;
 use uuid::Uuid;
+
+/// Calls the callback in `slot` without borrowing the state, since it can call back
+/// into the platform. Keeps a replacement that was registered during the call.
+/// Returns `None` if there is no callback, or if it is already running.
+fn with_callback<S, F: ?Sized, R>(
+    state: &RefCell<S>,
+    slot: fn(&mut S) -> &mut Option<Box<F>>,
+    call: impl FnOnce(&mut F) -> R,
+) -> Option<R> {
+    let mut callback = slot(&mut state.borrow_mut()).take()?;
+    let result = call(&mut callback);
+    slot(&mut state.borrow_mut()).get_or_insert(callback);
+    Some(result)
+}
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -158,7 +172,6 @@ impl WindowVisibility {
 /// A change to the connected displays, reported through
 /// [`App::observe_displays`](crate::App::observe_displays).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum DisplayEvent {
     /// A display was connected.
     Added(DisplayId),
@@ -188,7 +201,10 @@ bitflags::bitflags! {
 /// Converts a refresh rate in hertz to the time between refreshes, rejecting
 /// the zero, negative, and non-finite rates platforms use to mean "unknown".
 pub fn refresh_interval_from_hz(hertz: f64) -> Option<Duration> {
-    (hertz.is_finite() && hertz > 0.0).then(|| Duration::from_secs_f64(1.0 / hertz))
+    if !hertz.is_finite() || hertz <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(1.0 / hertz).ok()
 }
 
 /// Controls whether the application participates in the system's foreground UI.
@@ -471,7 +487,8 @@ pub trait Platform: 'static {
     /// of the OS-wide setting. Pass `None` to clear the override and follow the system
     /// again. The override is reflected by [`Platform::window_appearance`].
     ///
-    /// Supported on macOS and Windows. Other platforms ignore the override.
+    /// Supported on macOS, Windows and the test platform. Other platforms ignore the
+    /// override.
     fn set_window_appearance(&self, _appearance: Option<WindowAppearance>) {}
 
     /// Returns the window button layout configuration when supported.
@@ -1350,7 +1367,6 @@ pub enum TextInputStateChange {
 }
 
 /// The result of [`PlatformWindow::draw`].
-#[non_exhaustive]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum DrawOutcome {
     /// The scene was submitted for presentation.
@@ -1487,10 +1503,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_controls(&self) -> WindowControls {
         WindowControls::default()
     }
-    /// Registers the callback that identifies the window control under the pointer.
+    /// Registers the callback that identifies the window control at a point in
+    /// logical client coordinates.
     fn on_hit_test_window_control(
         &self,
-        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::WindowControlArea>>,
     ) {
     }
     fn start_window_move(&self) {}
@@ -1783,9 +1800,6 @@ fn run_blocking(runnable: RunnableVariant) {
 }
 
 #[doc(hidden)]
-pub type TimerResolutionGuard = gpui_util::Deferred<Box<dyn FnOnce() + Send>>;
-
-#[doc(hidden)]
 pub enum TasksIncluded {
     OnlyCompleted,
     CompletedAndRunning,
@@ -1805,17 +1819,7 @@ pub trait PlatformDispatcher: Send + Sync {
         }
     }
 
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority);
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant);
-
-    fn dispatch_on_main_thread_when_idle(
-        &self,
-        runnable: RunnableVariant,
-        timeout: Option<Duration>,
-    ) {
-        let _ = timeout;
-        self.dispatch_on_main_thread(runnable, Priority::Low);
-    }
 
     fn idle_time_remaining(&self) -> Option<Duration> {
         None
@@ -1834,8 +1838,8 @@ pub trait PlatformDispatcher: Send + Sync {
         Instant::now()
     }
 
-    fn increase_timer_resolution(&self) -> TimerResolutionGuard {
-        gpui_util::defer(Box::new(|| {}))
+    fn increase_timer_resolution(&self) -> Option<ParkGuard> {
+        None
     }
 }
 
@@ -1878,7 +1882,8 @@ pub trait PlatformTextSystem: Send + Sync {
     }
     /// Returns the selected face for consumers that need outlines, such as SVG text.
     /// Backends that copy or reconstruct font files should reuse the bytes across calls.
-    /// Returns `None` when the platform does not expose the font file.
+    /// Returns `None` when the platform does not expose the font file, or when the file
+    /// stores its glyphs only in formats that OpenType libraries can't read.
     fn font_data(&self, _font_id: FontId) -> Option<FontData> {
         None
     }
@@ -2151,6 +2156,11 @@ pub trait PlatformAtlas {
         DevicePixels(i32::MAX)
     }
 
+    /// Returns the tile for `key`, building and uploading it if it isn't cached.
+    ///
+    /// For [`AtlasTextureKind::Polychrome`] keys, the builder returns BGRA8 pixels with
+    /// straight alpha. The atlas premultiplies them before upload.
+    ///
     /// The builder runs with the atlas mutably borrowed and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
@@ -2194,6 +2204,11 @@ pub trait PlatformAtlas {
 
 #[doc(hidden)]
 pub trait AtlasBackend {
+    /// Allocates a tile and uploads `bytes` to it.
+    ///
+    /// [`AtlasTextureKind::Polychrome`] tiles arrive as BGRA8 with premultiplied alpha.
+    /// Shaders that sample them must scale all four channels by opacity and coverage, and
+    /// blend with a source color factor of one.
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -2258,6 +2273,17 @@ impl<Backend: Default> Default for AtlasState<Backend> {
     }
 }
 
+// Linear filtering interpolates channels independently. Weight colors by coverage
+// before sampling so transparent texels can't tint their neighbors.
+fn premultiply_bgra(bytes: &mut Cow<'_, [u8]>) {
+    if bytes.chunks_exact(4).all(|pixel| pixel[3] == 255) {
+        return;
+    }
+    for pixel in bytes.to_mut().as_chunks_mut().0 {
+        crate::color::premultiply(pixel);
+    }
+}
+
 impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn get_or_insert_with<'a>(
         &mut self,
@@ -2291,13 +2317,18 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes, svg_size)) = build()? else {
+                let Some((size, mut bytes, svg_size)) = build()? else {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                let tile =
-                    self.backend
-                        .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
+                let kind = entry.key().texture_kind();
+                match kind {
+                    AtlasTextureKind::Polychrome => premultiply_bgra(&mut bytes),
+                    AtlasTextureKind::Monochrome
+                    | AtlasTextureKind::Subpixel
+                    | AtlasTextureKind::PolychromeWide => {}
+                }
+                let tile = self.backend.insert(kind, is_image, size, &bytes)?;
                 Ok(Some(*entry.insert(AtlasEntry { tile, svg_size })))
             }
         }
@@ -3170,7 +3201,8 @@ pub struct WindowOptions {
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
 
-    /// Window icon in BGRA order (X11 only).
+    /// Window icon in BGRA order. Used on X11, and on Wayland compositors that support
+    /// `xdg-toplevel-icon-v1`. Wayland needs a square image: no icon is set otherwise.
     pub icon: Option<Arc<crate::BgraImage>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
@@ -3235,8 +3267,7 @@ pub struct WindowParams {
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub show: bool,
 
-    /// An image to set as the window icon (x11 only)
-    #[cfg_attr(feature = "wayland", allow(dead_code))]
+    /// An image to set as the window icon (X11 and Wayland)
     pub icon: Option<Arc<crate::BgraImage>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
@@ -3452,6 +3483,9 @@ pub struct PathPromptOptions {
     pub directories: bool,
     /// Should the prompt allow multiple files to be selected?
     pub multiple: bool,
+    /// Suggests where the file picker should open. The platform may ignore
+    /// this hint. Use `None` to keep the platform default.
+    pub starting_directory: Option<PathBuf>,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
 }
@@ -4127,7 +4161,7 @@ mod tests {
             refresh_interval_from_hz(120.0),
             Some(Duration::from_secs(1) / 120)
         );
-        for unknown in [0.0, -60.0, f64::NAN, f64::INFINITY] {
+        for unknown in [0.0, -60.0, f64::NAN, f64::INFINITY, 1e-20] {
             assert_eq!(refresh_interval_from_hz(unknown), None);
         }
     }

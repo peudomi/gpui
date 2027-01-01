@@ -327,7 +327,7 @@ impl MetalRenderer {
             "path_tile_vertex",
             "path_tile_fragment",
             pixel_format,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let shadows_pipeline_state = build_pipeline_state(
             &device,
@@ -336,7 +336,7 @@ impl MetalRenderer {
             "shadow_vertex",
             "shadow_fragment",
             pixel_format,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let quads_pipeline_state = build_pipeline_state(
             &device,
@@ -345,7 +345,7 @@ impl MetalRenderer {
             "quad_vertex",
             "quad_fragment",
             pixel_format,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let opaque_quads_pipeline_state = build_pipeline_state(
             &device,
@@ -354,7 +354,7 @@ impl MetalRenderer {
             "opaque_quad_vertex",
             "opaque_quad_fragment",
             pixel_format,
-            false,
+            None,
         )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
@@ -363,7 +363,7 @@ impl MetalRenderer {
             "underline_vertex",
             "underline_fragment",
             pixel_format,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let monochrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -372,7 +372,7 @@ impl MetalRenderer {
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
             pixel_format,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
@@ -381,7 +381,7 @@ impl MetalRenderer {
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
             pixel_format,
-            true,
+            Some(MTLBlendFactor::One),
         )?;
         let surfaces_pipeline_state = build_pipeline_state(
             &device,
@@ -390,7 +390,7 @@ impl MetalRenderer {
             "surface_vertex",
             "surface_fragment",
             pixel_format,
-            true,
+            Some(MTLBlendFactor::SourceAlpha),
         )?;
         // Blending is off so that the transparent output replaces what was drawn beneath it.
         let native_views_pipeline_state = build_pipeline_state(
@@ -400,7 +400,7 @@ impl MetalRenderer {
             "native_view_vertex",
             "native_view_fragment",
             pixel_format,
-            false,
+            None,
         )?;
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
@@ -1496,7 +1496,7 @@ fn build_pipeline_state(
     vertex_fn_name: &str,
     fragment_fn_name: &str,
     pixel_format: MTLPixelFormat,
-    blending: bool,
+    source_rgb: Option<MTLBlendFactor>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
     let vertex_fn = library
         .newFunctionWithName(&NSString::from_str(vertex_fn_name))
@@ -1512,10 +1512,10 @@ fn build_pipeline_state(
     // SAFETY: Index zero is within the pipeline's color attachment array.
     let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
     color_attachment.setPixelFormat(pixel_format);
-    color_attachment.setBlendingEnabled(blending);
+    color_attachment.setBlendingEnabled(source_rgb.is_some());
     color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
     color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+    color_attachment.setSourceRGBBlendFactor(source_rgb.unwrap_or(MTLBlendFactor::One));
     color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
     color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);

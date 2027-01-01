@@ -1,5 +1,5 @@
 use crate::{
-    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, ImageCacheProvider,
+    AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, ImageCacheProvider,
     InspectorElementId, LayoutId, ParentElement, Pixels, Style, StyleRefinement, Styled, Window,
 };
 use refineable::Refineable;
@@ -76,6 +76,11 @@ impl Element for ImageCacheElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        // skip children
+        if self.style.display == Some(Display::None) {
+            return;
+        }
+
         for child in &mut self.children {
             child.prepaint(window, cx);
         }
@@ -91,11 +96,33 @@ impl Element for ImageCacheElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // skip children
+        if self.style.display == Some(Display::None) {
+            return;
+        }
+
         let image_cache = self.image_cache_provider.provide(window, cx);
         window.with_image_cache(Some(image_cache), |window| {
             for child in &mut self.children {
                 child.paint(window, cx);
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IntoElement as _, RetainAllImageCache, TestAppContext, point, px, size};
+
+    #[gpui::test]
+    fn hidden_image_cache_skips_its_children(cx: &mut TestAppContext) {
+        cx.add_empty_window()
+            .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                image_cache(RetainAllImageCache::new(cx))
+                    .hidden()
+                    .child("child")
+                    .into_any_element()
+            });
     }
 }
