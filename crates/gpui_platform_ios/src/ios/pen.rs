@@ -17,6 +17,8 @@ use objc2_ui_kit::{
 };
 use std::{cell::RefCell, collections::HashMap, time::Duration};
 
+const REVISION_WINDOW: f64 = 1.;
+
 define_class!(
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
@@ -93,7 +95,7 @@ pub(super) fn owns(recognizer: &UIGestureRecognizer) -> bool {
 struct PenState {
     next_id: u64,
     strokes: HashMap<usize, TouchId>,
-    revisions: HashMap<isize, TouchId>,
+    revisions: HashMap<isize, (TouchId, f64)>,
     hover: Option<TouchId>,
 }
 
@@ -178,7 +180,10 @@ impl PenInput {
         let pen_event = {
             let mut state = self.state.borrow_mut();
             let id = if phase == PenPhase::Down {
-                state.revisions.clear();
+                let now = touch.timestamp();
+                state
+                    .revisions
+                    .retain(|_, (_, issued)| now - *issued < REVISION_WINDOW);
                 let id = state.issue_id();
                 state.strokes.insert(key, id);
                 id
@@ -206,7 +211,9 @@ impl PenInput {
             }
             for sample in &samples {
                 if let Some(sample_id) = sample.id {
-                    state.revisions.insert(sample_id.0 as isize, id);
+                    state
+                        .revisions
+                        .insert(sample_id.0 as isize, (id, touch.timestamp()));
                 }
             }
 
@@ -256,7 +263,7 @@ impl PenInput {
                     continue;
                 };
                 let index = index.integerValue();
-                let Some(id) = state.revisions.get(&index).copied() else {
+                let Some((id, _)) = state.revisions.get(&index).copied() else {
                     continue;
                 };
                 let mut sample = touch_sample(&touch, view);

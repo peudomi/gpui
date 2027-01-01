@@ -6,12 +6,12 @@ use crate::{
     Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource, FileDropEvent,
     FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId,
     IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
-    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PenEvent, PenGestureEvent, PenPhase, PinchEvent, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, TooltipId, TouchClickEvent,
-    Visibility, Window, WindowControlArea, element::ElementBox, geometry::PrecisePixels, point,
-    size, window::ElementMouseListener,
+    LongPressEvent, ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow,
+    ParentElement, PenEvent, PenGestureEvent, PenPhase, PinchEvent, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, TooltipId,
+    TouchClickEvent, TouchDragEvent, TouchPhase, Visibility, Window, WindowControlArea,
+    element::ElementBox, geometry::PrecisePixels, point, size, window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2931,20 +2931,14 @@ impl Interactivity {
                     let drag_cursor_style = self.base_style.mouse_cursor;
                     let pending_mouse_down = pending_mouse_down.clone();
                     let origin = hitbox.origin;
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture {
-                            return;
-                        }
-
-                        let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                        if let Some(mouse_down) = pending_mouse_down.clone()
-                            && !cx.has_active_drag()
-                            && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
-                            && let Some(listener) = drag_listener.take()
-                            && mouse_down.button == MouseButton::Left
-                        {
+                    let drag_listener = Rc::new(RefCell::new(drag_listener.take()));
+                    let start_drag = Rc::new(
+                        move |position: Point<Pixels>, window: &mut Window, cx: &mut App| {
+                            let Some(listener) = drag_listener.borrow_mut().take() else {
+                                return false;
+                            };
                             *clicked_state.borrow_mut() = ElementClickedState::default();
-                            let cursor_offset = event.position - origin;
+                            let cursor_offset = position - origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
                                 cursor_offset,
@@ -2966,8 +2960,60 @@ impl Interactivity {
                                 cursor_style: drag_cursor_style,
                                 external_payload_source,
                             });
-                            pending_mouse_down.take();
                             window.refresh();
+                            true
+                        },
+                    );
+                    window.on_mouse_event({
+                        let start_drag = start_drag.clone();
+                        move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                return;
+                            }
+
+                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            if let Some(mouse_down) = pending_mouse_down.clone()
+                                && !cx.has_active_drag()
+                                && (event.position - mouse_down.position).magnitude()
+                                    > DRAG_THRESHOLD
+                                && mouse_down.button == MouseButton::Left
+                                && start_drag(event.position, window, cx)
+                            {
+                                pending_mouse_down.take();
+                                cx.stop_propagation();
+                            }
+                        }
+                    });
+                    let starts_on_touch_down =
+                        click_listeners.is_empty() && aux_click_listeners.is_empty();
+                    if starts_on_touch_down {
+                        let hitbox = hitbox.clone();
+                        let start_drag = start_drag.clone();
+                        window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.phase == TouchPhase::Started
+                                && !window.default_prevented()
+                                && !cx.has_active_drag()
+                                && hitbox.is_hovered(window)
+                                && start_drag(event.start_position, window, cx)
+                            {
+                                window.prevent_default();
+                                window.drive_drag_by_touch();
+                                cx.stop_propagation();
+                            }
+                        });
+                    }
+                    let hitbox = hitbox.clone();
+                    window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.phase == TouchPhase::Started
+                            && !window.default_prevented()
+                            && !cx.has_active_drag()
+                            && hitbox.is_hovered(window)
+                            && start_drag(event.start_position, window, cx)
+                        {
+                            window.prevent_default();
+                            window.drive_drag_by_touch();
                             cx.stop_propagation();
                         }
                     });

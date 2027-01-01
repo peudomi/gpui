@@ -2475,6 +2475,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit",
+ "objc2-uniform-type-identifiers",
  "parking_lot 0.13.0",
  "raw-window-handle",
  "slotmap",
@@ -4282,6 +4283,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "objc2-uniform-type-identifiers",
 ]
 
 [[package]]

@@ -1361,6 +1361,7 @@ pub struct Window {
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
+    touch_drives_drag: bool,
     refreshing: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     focus: Option<FocusId>,
@@ -2535,6 +2536,7 @@ impl Window {
             touch_prediction_enabled: true,
             long_press_timer: None,
             long_press_capture: None,
+            touch_drives_drag: false,
             refreshing: false,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
@@ -6997,6 +6999,55 @@ impl Window {
         }
     }
 
+    pub(crate) fn drive_drag_by_touch(&mut self) {
+        self.touch_drives_drag = true;
+    }
+
+    fn drag_by_touch(&mut self, phase: crate::TouchPhase, position: Point<Pixels>, cx: &mut App) {
+        if !self.touch_drives_drag {
+            return;
+        }
+        if !cx.has_active_drag() {
+            self.touch_drives_drag = false;
+            return;
+        }
+        let modifiers = self.modifiers();
+        match phase {
+            crate::TouchPhase::Started => {}
+            crate::TouchPhase::Moved => {
+                self.mouse_position = position;
+                cx.propagate();
+                self.dispatch_mouse_event(
+                    &MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers,
+                    },
+                    cx,
+                );
+            }
+            crate::TouchPhase::Ended => {
+                self.touch_drives_drag = false;
+                self.mouse_position = position;
+                cx.propagate();
+                self.dispatch_mouse_event(
+                    &MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers,
+                        click_count: 1,
+                    },
+                    cx,
+                );
+            }
+            crate::TouchPhase::Cancelled => {
+                self.touch_drives_drag = false;
+                cx.stop_active_drag(self);
+                self.refresh();
+            }
+        }
+    }
+
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
         match gesture {
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
@@ -7021,6 +7072,7 @@ impl Window {
                     self.touch_gestures
                         .resolve_touch_drag(self.default_prevented);
                 }
+                self.drag_by_touch(touch_drag.phase, touch_drag.position, cx);
             }
             RecognizedTouchGesture::LongPress(long_press) => {
                 self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
@@ -7036,6 +7088,7 @@ impl Window {
                     crate::TouchPhase::Ended | crate::TouchPhase::Cancelled
                 );
                 self.dispatch_mouse_event(&long_press, cx);
+                self.drag_by_touch(long_press.phase, long_press.position, cx);
                 if started {
                     let claimed = self.default_prevented;
                     self.touch_gestures.resolve_long_press(claimed);
@@ -10983,6 +11036,127 @@ mod tests {
         path: PathBuf,
         observed_drag_moves: Rc<RefCell<Vec<Point<Pixels>>>>,
         observed_drops: Rc<RefCell<Vec<PathBuf>>>,
+    }
+
+    struct TouchDragView {
+        clickable: bool,
+        moves: Rc<RefCell<Vec<Point<Pixels>>>>,
+        drops: Rc<RefCell<Vec<u32>>>,
+    }
+
+    impl Render for TouchDragView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("touch-drop")
+                .size_full()
+                .on_drop({
+                    let drops = self.drops.clone();
+                    move |value: &u32, _, _| drops.borrow_mut().push(*value)
+                })
+                .child(
+                    div()
+                        .id("touch-drag")
+                        .w(px(50.))
+                        .h(px(50.))
+                        .when(self.clickable, |this| this.on_click(|_, _, _| {}))
+                        .on_drag(7u32, |_, _, _, cx| cx.new(|_| Empty))
+                        .on_drag_move({
+                            let moves = self.moves.clone();
+                            move |event: &DragMoveEvent<u32>, _, _| {
+                                moves.borrow_mut().push(event.event.position)
+                            }
+                        }),
+                )
+        }
+    }
+
+    fn touch(phase: TouchPhase, position: Point<Pixels>) -> PlatformInput {
+        TouchEvent {
+            id: TouchId(1),
+            phase,
+            position,
+            predicted_position: None,
+            force: None,
+            timestamp: None,
+        }
+        .to_platform_input()
+    }
+
+    fn open_touch_drag_view(
+        cx: &mut TestAppContext,
+        clickable: bool,
+    ) -> (
+        AnyWindowHandle,
+        Rc<RefCell<Vec<Point<Pixels>>>>,
+        Rc<RefCell<Vec<u32>>>,
+    ) {
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let moves = moves.clone();
+                let drops = drops.clone();
+                move |_, _| TouchDragView {
+                    clickable,
+                    moves,
+                    drops,
+                }
+            })
+            .into();
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        (window, moves, drops)
+    }
+
+    #[gpui::test]
+    fn touch_drags_a_handle_from_touch_down(cx: &mut TestAppContext) {
+        let (window, moves, drops) = open_touch_drag_view(cx, false);
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(touch(TouchPhase::Started, point(px(10.), px(10.))), cx);
+            assert!(cx.has_active_drag());
+            window.dispatch_event(touch(TouchPhase::Moved, point(px(120.), px(90.))), cx);
+            assert_eq!(window.mouse_position(), point(px(120.), px(90.)));
+            window.dispatch_event(touch(TouchPhase::Ended, point(px(150.), px(100.))), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert_eq!(moves.borrow().last(), Some(&point(px(120.), px(90.))));
+        assert_eq!(*drops.borrow(), vec![7]);
+    }
+
+    #[gpui::test]
+    fn touch_pans_over_a_clickable_draggable_until_long_press(cx: &mut TestAppContext) {
+        let (window, _, drops) = open_touch_drag_view(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(touch(TouchPhase::Started, point(px(10.), px(10.))), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        cx.advance_clock(
+            super::GestureTuning::default().long_press_duration + Duration::from_millis(1),
+        );
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            assert!(cx.has_active_drag());
+            window.dispatch_event(touch(TouchPhase::Moved, point(px(120.), px(90.))), cx);
+            window.dispatch_event(touch(TouchPhase::Ended, point(px(120.), px(90.))), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert_eq!(*drops.borrow(), vec![7]);
+    }
+
+    #[gpui::test]
+    fn cancelled_touch_drag_drops_nothing(cx: &mut TestAppContext) {
+        let (window, _, drops) = open_touch_drag_view(cx, false);
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(touch(TouchPhase::Started, point(px(10.), px(10.))), cx);
+            window.dispatch_event(touch(TouchPhase::Moved, point(px(80.), px(80.))), cx);
+            window.dispatch_event(touch(TouchPhase::Cancelled, point(px(80.), px(80.))), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert!(drops.borrow().is_empty());
     }
 
     struct FileDropExitView(Rc<Cell<usize>>);

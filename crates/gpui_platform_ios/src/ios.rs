@@ -2,6 +2,8 @@
 
 mod application;
 mod display;
+mod document_picker;
+mod menu;
 mod events;
 mod multitouch;
 mod pen;

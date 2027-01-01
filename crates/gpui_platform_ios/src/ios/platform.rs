@@ -3,13 +3,12 @@
 //! This implements the Platform trait for iOS using UIKit.
 //! Key differences from macOS:
 //! - Uses UIApplication instead of NSApplication
-//! - No menu bar (iOS apps don't have traditional menus)
 //! - No windowed mode (iOS apps are always fullscreen on their display)
 //! - Touch-based input instead of mouse
 //! - System keyboard handling differs significantly
 
 use super::{CallbackSlot, application::IosApplicationState};
-use super::{IosDisplay, IosWindow};
+use super::{IosDisplay, IosWindow, menu::IosMenuState};
 use anyhow::anyhow;
 use block2::RcBlock;
 use futures::{
@@ -17,10 +16,10 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
-    ForegroundExecutor, GestureTuning, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode,
-    Result, Task, ThermalState, WindowAppearance, WindowParams, px,
+    Action, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
+    ForegroundExecutor, GestureTuning, Keymap, Menu, MenuCommandState, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
+    PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams, px,
 };
 use gpui_platform_apple::{
     AppleActivity, AppleDispatcher, keychain, main_thread_marker,
@@ -55,6 +54,7 @@ pub(crate) struct IosPlatformState {
     display_observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     display_task: RefCell<Option<Task<()>>>,
     displays_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
+    pub(super) menus: IosMenuState,
 }
 
 impl Default for IosPlatform {
@@ -79,6 +79,7 @@ impl IosPlatform {
             display_observers: RefCell::new(Vec::new()),
             display_task: RefCell::new(None),
             displays_changed_callback: CallbackSlot::default(),
+            menus: IosMenuState::default(),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -200,6 +201,21 @@ impl Platform for IosPlatform {
         }
     }
 
+    fn install_menus(&self, menus: &[Menu], keymap: &Keymap) {
+        self.0.menus.install(menus, keymap);
+    }
+
+    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
+        self.0.menus.action.set(callback);
+    }
+
+    fn on_validate_app_menu_command(
+        &self,
+        callback: Box<dyn FnMut(&dyn Action) -> Option<MenuCommandState>>,
+    ) {
+        self.0.menus.validate.set(callback);
+    }
+
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.displays_changed_callback.set(callback);
     }
@@ -317,30 +333,32 @@ impl Platform for IosPlatform {
 
     fn prompt_for_paths(
         &self,
-        _options: PathPromptOptions,
+        options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
         let (tx, rx) = oneshot::channel();
-        if tx
-            .send(Err(anyhow!("File picker not yet implemented for iOS")))
-            .is_err()
-        {
-            log::debug!("GPUI iOS: File picker receiver was dropped");
+        match self.presented_view_controller() {
+            Some(presenter) => super::document_picker::present(
+                &presenter,
+                options.directories && !options.files,
+                options.multiple,
+                tx,
+            ),
+            None => {
+                tx.send(Err(anyhow!("No view controller to present the file picker")))
+                    .ok();
+            }
         }
         rx
     }
 
     fn prompt_for_new_path(
         &self,
-        _directory: &Path,
-        _suggested_name: Option<&str>,
+        directory: &Path,
+        suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (tx, rx) = oneshot::channel();
-        if tx
-            .send(Err(anyhow!("Save dialog not yet implemented for iOS")))
-            .is_err()
-        {
-            log::debug!("GPUI iOS: Save dialog receiver was dropped");
-        }
+        tx.send(Ok(Some(unused_path(directory, suggested_name.unwrap_or("Untitled")))))
+            .ok();
         rx
     }
 
@@ -522,4 +540,24 @@ impl SFSafariViewController {
         #[unsafe(method_family = init)]
         unsafe fn init_with_url(this: objc2::rc::Allocated<Self>, url: &NSURL) -> Retained<Self>;
     );
+}
+
+fn unused_path(directory: &Path, name: &str) -> PathBuf {
+    let candidate = directory.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let name = Path::new(name);
+    let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = name.extension().map(|extension| extension.to_string_lossy());
+    (2..)
+        .map(|number| {
+            let file = match &extension {
+                Some(extension) => format!("{stem} {number}.{extension}"),
+                None => format!("{stem} {number}"),
+            };
+            directory.join(file)
+        })
+        .find(|path| !path.exists())
+        .unwrap_or(candidate)
 }

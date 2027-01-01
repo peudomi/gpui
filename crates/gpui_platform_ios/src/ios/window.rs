@@ -214,6 +214,27 @@ define_class!(
             });
         }
 
+        #[unsafe(method(handleTwoFingerRotation:))]
+        fn handle_two_finger_rotation(
+            &self,
+            recognizer: &objc2_ui_kit::UIRotationGestureRecognizer,
+        ) {
+            self.ivars().with_window(|window| {
+                if let Some(input) = super::multitouch::rotation_event(recognizer, &window.view) {
+                    window.input_callback.with(|callback| callback(input));
+                }
+            });
+        }
+
+        #[unsafe(method(handleTwoFingerTap:))]
+        fn handle_two_finger_tap(&self, recognizer: &objc2_ui_kit::UITapGestureRecognizer) {
+            self.ivars().with_window(|window| {
+                for input in super::multitouch::tap_events(recognizer, &window.view) {
+                    window.input_callback.with(|callback| callback(input));
+                }
+            });
+        }
+
         #[unsafe(method(handleBackGesture:))]
         fn handle_back_gesture(&self, recognizer: &UIScreenEdgePanGestureRecognizer) {
             self.ivars()

@@ -134,6 +134,25 @@ source (`zed-industries/gpui`, and before it `zed-industries/zed`):
   key-input `draw_after_input` to claimed pen events. iOS draws after a
   claimed Pencil touch when nothing has been presented since the last
   `CADisplayLink` tick.
+- On iOS, `prompt_for_paths` presents a `UIDocumentPickerViewController`
+  (copies of the picked files, or folders when only directories are asked
+  for), and `prompt_for_new_path` returns an unused path in the given
+  directory without showing any UI, since UIKit has no save panel that hands
+  back a path before the file exists.
+- On iOS, UIKit recognizers add two-finger gestures: a pan becomes a
+  `ScrollEvent`, a pinch and a rotation become `PinchEvent`s, and a tap
+  becomes a secondary click at the fingers' centre. `PinchEvent` gains a
+  `rotation` field (degrees since the previous event, clockwise), which other
+  platforms leave at zero.
+- On iOS, `install_menus` builds the iPadOS main menu (menu bar and the
+  keyboard shortcut overlay) from the app's menus through the app delegate's
+  `buildMenuWithBuilder:`: the first menu joins the application menu, menus
+  named like a standard one (File, Edit, Format, View, Window, Help) are
+  inserted at the top of it, and others go before Window. Items become
+  `UICommand`s, or `UIKeyCommand`s when their action has a single-keystroke
+  binding, and are validated and dispatched through the same
+  `on_validate_app_menu_command` / `on_app_menu_action` callbacks as macOS.
+  The app delegate is now a `UIResponder`.
 - On an auto-sized axis, absolute padding is snapped as a pair: the sum of both
   sides is rounded to device pixels and split by the authored ratio. Ported
   from [gpui-ce](https://github.com/gpui-ce/gpui-ce) #217 (Apache-2.0).

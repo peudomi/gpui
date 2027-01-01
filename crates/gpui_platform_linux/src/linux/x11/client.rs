@@ -1497,6 +1497,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
                     delta: 0.0,
+                    rotation: 0.0,
                     modifiers,
                     phase: gpui::TouchPhase::Started,
                 }));
@@ -1516,6 +1517,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
                     delta: zoom_delta,
+                    rotation: 0.0,
                     modifiers,
                     phase: gpui::TouchPhase::Moved,
                 }));
@@ -1531,6 +1533,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
                     delta: 0.0,
+                    rotation: 0.0,
                     modifiers,
                     phase: gpui::TouchPhase::Ended,
                 }));

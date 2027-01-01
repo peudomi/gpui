@@ -5,7 +5,7 @@ use objc2::{
     ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class, extern_methods,
     msg_send,
     rc::{Allocated, Retained},
-    runtime::AnyObject,
+    runtime::{AnyObject, ProtocolObject},
     sel,
 };
 use objc2_foundation::{
@@ -14,9 +14,9 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::CADisplayLink;
 use objc2_ui_kit::{
-    UIApplication, UIApplicationDelegate, UIApplicationLaunchOptionsKey, UIOpenURLContext, UIScene,
-    UISceneConfiguration, UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIWindowScene,
-    UIWindowSceneDelegate,
+    UIApplication, UIApplicationDelegate, UIApplicationLaunchOptionsKey, UICommand, UIMenuBuilder,
+    UIOpenURLContext, UIResponder, UIScene, UISceneConfiguration, UISceneConnectionOptions,
+    UISceneDelegate, UISceneSession, UIWindowScene, UIWindowSceneDelegate,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -202,7 +202,7 @@ impl SceneConnectionOptions {
 }
 
 define_class!(
-    #[unsafe(super = NSObject)]
+    #[unsafe(super(UIResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "GPUIIosAppDelegate"]
     #[ivars = Weak<IosPlatformState>]
@@ -218,6 +218,28 @@ define_class!(
                 .unwrap_or_default();
             let this = this.set_ivars(platform);
             unsafe { msg_send![super(this), init] }
+        }
+
+        #[unsafe(method(buildMenuWithBuilder:))]
+        fn build_menu(&self, builder: &ProtocolObject<dyn UIMenuBuilder>) {
+            let _: () = unsafe { msg_send![super(self), buildMenuWithBuilder: builder] };
+            if let Some(platform) = self.ivars().upgrade() {
+                platform.menus.build(builder, self.mtm());
+            }
+        }
+
+        #[unsafe(method(validateCommand:))]
+        fn validate_command(&self, command: &UICommand) {
+            if let Some(platform) = self.ivars().upgrade() {
+                platform.menus.validate(command);
+            }
+        }
+
+        #[unsafe(method(gpuiMenuCommand:))]
+        fn menu_command(&self, command: &UICommand) {
+            if let Some(platform) = self.ivars().upgrade() {
+                platform.menus.perform(command);
+            }
         }
     }
 
