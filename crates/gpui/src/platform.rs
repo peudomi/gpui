@@ -1339,6 +1339,11 @@ pub struct WindowInsets {
     /// Content inset from an edge by `d` lines up with the display by using a
     /// radius of `radius - d`. (iOS 26+: a concentric `UICornerConfiguration`.)
     pub corner_radii: Corners<Pixels>,
+    /// The region the system's window controls take in a corner of the
+    /// window, and empty where the platform draws none over the content.
+    /// Content sharing a row with them can start past its horizontal edge and
+    /// center on it vertically. (iPadOS 26+: the safe area's corner adaptation.)
+    pub window_controls: Bounds<Pixels>,
 }
 
 impl WindowInsets {

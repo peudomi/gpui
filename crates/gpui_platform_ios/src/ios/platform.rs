@@ -289,6 +289,13 @@ impl Platform for IosPlatform {
         Some(Rc::new(IosGestures))
     }
 
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        self.0.application.appearance.set(appearance);
+        self.0
+            .application
+            .with_windows(|window| window.set_appearance(appearance));
+    }
+
     fn window_appearance(&self) -> WindowAppearance {
         unsafe {
             let Some(controller) = self.root_view_controller() else {

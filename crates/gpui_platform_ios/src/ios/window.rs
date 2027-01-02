@@ -41,7 +41,8 @@ use objc2_ui_kit::{
     UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
     UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITouchType, UITraitCollection,
     UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle, UIView,
-    UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene,
+    UIViewAutoresizing, UIViewController, UIViewLayoutRegion, UIViewLayoutRegionAdaptivityAxis,
+    UIWindow, UIWindowScene,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, UiKitDisplayHandle, UiKitWindowHandle};
@@ -61,7 +62,7 @@ struct KeyboardDismissTouch {
 }
 
 /// Global storage for the current status bar style.
-/// 0 = default (dark content), 1 = light content.
+/// 0 = follows the interface style, 1 = light content, 2 = dark content.
 /// Accessed from the main thread only.
 static STATUS_BAR_STYLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
@@ -88,10 +89,10 @@ define_class!(
         #[unsafe(method(preferredStatusBarStyle))]
         fn preferred_status_bar_style(&self) -> UIStatusBarStyle {
             let style = STATUS_BAR_STYLE.load(std::sync::atomic::Ordering::Relaxed);
-            if style == 1 {
-                UIStatusBarStyle::LightContent
-            } else {
-                UIStatusBarStyle::DarkContent
+            match style {
+                1 => UIStatusBarStyle::LightContent,
+                2 => UIStatusBarStyle::DarkContent,
+                _ => UIStatusBarStyle::Default,
             }
         }
 
@@ -121,7 +122,7 @@ pub fn set_status_bar_style(style: crate::StatusBarContentStyle) {
 
     let value = match style {
         StatusBarContentStyle::Light => 1,
-        StatusBarContentStyle::Dark => 0,
+        StatusBarContentStyle::Dark => 2,
     };
     STATUS_BAR_STYLE.store(value, std::sync::atomic::Ordering::Relaxed);
 
@@ -465,6 +466,9 @@ impl IosWindow {
         let view_controller = ViewController::new(main_thread);
         view_controller.setView(Some(&view));
         window.setRootViewController(Some(&view_controller));
+        window.setOverrideUserInterfaceStyle(user_interface_style(
+            platform.application.appearance.get(),
+        ));
 
         // Make the window visible
         window.makeKeyAndVisible();
@@ -828,7 +832,46 @@ impl IosWindowState {
                 ..Default::default()
             },
             corner_radii: self.display_corner_radii(),
+            window_controls: self.window_controls(),
         }
+    }
+
+    fn window_controls(&self) -> Bounds<Pixels> {
+        if !self
+            .view
+            .respondsToSelector(sel!(edgeInsetsForLayoutRegion:))
+        {
+            return Bounds::default();
+        }
+        let insets = |axis| {
+            self.view.edgeInsetsForLayoutRegion(
+                &UIViewLayoutRegion::safeAreaLayoutRegionWithCornerAdaptation(axis),
+            )
+        };
+        let plain = insets(UIViewLayoutRegionAdaptivityAxis::None);
+        let beside = insets(UIViewLayoutRegionAdaptivityAxis::Horizontal);
+        let below = insets(UIViewLayoutRegionAdaptivityAxis::Vertical);
+        let width = self.view.bounds().size.width;
+        let (left, right) = if beside.left > plain.left {
+            (plain.left, beside.left)
+        } else if beside.right > plain.right {
+            (width - beside.right, width - plain.right)
+        } else {
+            return Bounds::default();
+        };
+        if below.top <= plain.top {
+            return Bounds::default();
+        }
+        bounds_from_rect(CGRect::new(
+            CGPoint::new(left, plain.top),
+            CGSize::new(right - left, below.top - plain.top),
+        ))
+    }
+
+    pub(super) fn set_appearance(&self, appearance: Option<WindowAppearance>) {
+        self.window
+            .setOverrideUserInterfaceStyle(user_interface_style(appearance));
+        self.view_controller.setNeedsStatusBarAppearanceUpdate();
     }
 
     fn display_corner_radii(&self) -> Corners<Pixels> {
@@ -980,6 +1023,16 @@ impl IosWindowState {
         self.resize_callback
             .with(|callback| callback(new_size, new_scale));
         self.present_frame_with_transaction();
+    }
+}
+
+fn user_interface_style(appearance: Option<WindowAppearance>) -> UIUserInterfaceStyle {
+    match appearance {
+        None => UIUserInterfaceStyle::Unspecified,
+        Some(WindowAppearance::Light | WindowAppearance::VibrantLight) => {
+            UIUserInterfaceStyle::Light
+        }
+        Some(WindowAppearance::Dark | WindowAppearance::VibrantDark) => UIUserInterfaceStyle::Dark,
     }
 }
 

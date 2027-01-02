@@ -1973,7 +1973,8 @@ impl App {
     /// the OS-wide setting. Pass `None` to clear the override and follow the system again.
     /// The current value is reported by [`App::window_appearance`].
     ///
-    /// On macOS and Windows this updates the native window chrome of every window. Use this
+    /// On macOS, Windows and iOS this updates the native window chrome of every window, and
+    /// on iOS the status bar and menu bar drawn over it. Use this
     /// when the app uses a dark theme while the system is in light mode (or vice versa)
     /// so the window edges render to match the theme. While an appearance is forced,
     /// windows stop tracking system light/dark changes; pass `None` to resume following

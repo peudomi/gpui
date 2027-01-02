@@ -1,5 +1,5 @@
 use super::{CallbackSlot, platform::IosPlatformState, window::IosWindowState};
-use gpui::{AnyWindowHandle, AppLifecyclePhase, WindowVisibility};
+use gpui::{AnyWindowHandle, AppLifecyclePhase, WindowAppearance, WindowVisibility};
 use gpui_platform_apple::main_thread_marker;
 use objc2::{
     ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class, extern_methods,
@@ -35,6 +35,7 @@ pub(super) struct IosApplicationState {
     // The link retains its delegate target, which only weakly references this state.
     display_link: RefCell<Option<Retained<CADisplayLink>>>,
     windows: RefCell<Vec<Weak<IosWindowState>>>,
+    pub(super) appearance: Cell<Option<WindowAppearance>>,
 }
 
 thread_local! {
